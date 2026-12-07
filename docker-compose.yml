@@ -7,8 +7,10 @@ services:
     # Start with Docker after a host/Docker restart. depends_on is not honoured
     # then, so the policy also covers a start before redis is up.
     restart: unless-stopped
+    # Localhost only: the dashboard/API has no auth and can delete originals
+    # (see docs/user/02_configuration.md "Security & network exposure").
     ports:
-      - "9000:9000"
+      - "127.0.0.1:9000:9000"
     volumes:
       - ./services/orchestrator/app:/app/app:ro
       - ./config:/app/config
