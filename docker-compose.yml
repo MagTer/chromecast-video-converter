@@ -4,6 +4,9 @@ services:
       context: ./services/orchestrator
       dockerfile: Dockerfile
     image: chromecast-video-converter/orchestrator:dev
+    # Start with Docker after a host/Docker restart. depends_on is not honoured
+    # then, so the policy also covers a start before redis is up.
+    restart: unless-stopped
     ports:
       - "9000:9000"
     volumes:
@@ -27,6 +30,7 @@ services:
       context: ./services/folder-watcher
       dockerfile: Dockerfile
     image: chromecast-video-converter/folder-watcher:dev
+    restart: unless-stopped
     depends_on:
       - orchestrator
     volumes:
@@ -75,6 +79,7 @@ services:
 
   redis:
     image: redis:8
+    restart: unless-stopped
     volumes:
       - redis_data:/data
 
