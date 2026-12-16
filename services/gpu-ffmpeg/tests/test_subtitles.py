@@ -150,6 +150,63 @@ def test_embedded_subtitle_input_indices_reads_selection():
     assert worker._embedded_subtitle_input_indices(BuilderWithoutSelection()) == set()
 
 
+class LangSubtitleStream:
+    def __init__(self, input_index: int, language: str | None):
+        self.input_index = input_index
+        self.language = language
+
+
+class SelectingBuilder:
+    def __init__(self, selection):
+        self.selected_subtitle_streams = selection
+
+
+def _output_with_sub_languages(*languages: str | None) -> dict:
+    streams: list[dict] = [{"codec_type": "video"}]
+    for language in languages:
+        tags = {"language": language} if language else {}
+        streams.append({"codec_type": "subtitle", "codec_name": "mov_text", "tags": tags})
+    return {"streams": streams}
+
+
+def test_verified_embedded_indices_trusts_matching_output():
+    builder = SelectingBuilder([LangSubtitleStream(39, "swe"), LangSubtitleStream(0, "eng")])
+    output = _output_with_sub_languages("swe", "eng")
+    assert worker._verified_embedded_input_indices(builder, output) == {39, 0}
+
+
+def test_verified_embedded_indices_ignores_output_without_subtitles():
+    # An output made before subtitles were embedded: skipping the selected
+    # track would leave it neither embedded nor exported.
+    builder = SelectingBuilder([LangSubtitleStream(1, "eng")])
+    output = _output_with_sub_languages()
+    assert worker._verified_embedded_input_indices(builder, output) == set()
+
+
+def test_verified_embedded_indices_ignores_language_mismatch():
+    # Output made under other language preferences.
+    builder = SelectingBuilder([LangSubtitleStream(1, "swe")])
+    output = _output_with_sub_languages("eng")
+    assert worker._verified_embedded_input_indices(builder, output) == set()
+
+
+def test_verified_embedded_indices_ignores_count_mismatch():
+    builder = SelectingBuilder([LangSubtitleStream(0, "eng"), LangSubtitleStream(1, "eng")])
+    output = _output_with_sub_languages("eng")
+    assert worker._verified_embedded_input_indices(builder, output) == set()
+
+
+def test_verified_embedded_indices_untagged_selection_matches_any_language():
+    builder = SelectingBuilder([LangSubtitleStream(3, None)])
+    output = _output_with_sub_languages("und")
+    assert worker._verified_embedded_input_indices(builder, output) == {3}
+
+
+def test_verified_embedded_indices_unprobeable_output_skips_nothing():
+    builder = SelectingBuilder([LangSubtitleStream(0, "eng")])
+    assert worker._verified_embedded_input_indices(builder, {}) == set()
+
+
 def test_subtitle_report_flags_lost_subtitles(monkeypatch, tmp_path):
     source = tmp_path / "movie.mkv"
     output = tmp_path / "movie-chromecast.mp4"
