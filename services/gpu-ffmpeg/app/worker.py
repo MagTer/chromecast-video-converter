@@ -919,6 +919,15 @@ def _temporary_output_path(output_path: Path) -> Path:
     return output_path.with_name(f"{output_path.name}.part")
 
 
+def _legacy_temporary_output_path(output_path: Path) -> Path:
+    """Pre-``.mp4.part`` scratch name (``X-chromecast.part.mp4``).
+
+    An encode interrupted before the rename shipped can leave one behind; it
+    still ends in ``.mp4``, so Jellyfin lists it as a video until removed.
+    """
+    return output_path.with_name(f"{output_path.stem}.part{output_path.suffix}")
+
+
 def _finalize_output(writing_path: Path, output_path: Path) -> None:
     """Atomically publish a validated encode as the final output."""
     os.replace(writing_path, output_path)
@@ -969,32 +978,6 @@ def _embedded_subtitle_input_indices(builder: FFmpegBuilder) -> set[int]:
         if selector is None:
             return set()
         selected, _ = selector()
-    return {stream.input_index for stream in selected}
-
-
-def _verified_embedded_input_indices(builder: FFmpegBuilder, output_analysis: dict) -> set[int]:
-    """Selection indices, but only when an existing output provably embeds them.
-
-    An output made earlier (other language preferences, or before subtitles
-    were embedded at all) may not contain what the builder would select today.
-    Trust the selection only if the output's subtitle streams match it in count
-    and, stream by stream, in language; otherwise skip nothing, so no track can
-    end up neither embedded nor exported as a sidecar.
-    """
-    selected = getattr(builder, "selected_subtitle_streams", None)
-    if selected is None:
-        selector = getattr(builder, "select_subtitle_streams", None)
-        if selector is None:
-            return set()
-        selected, _ = selector()
-    output_subs = _subtitle_streams(output_analysis)
-    if not selected or len(output_subs) != len(selected):
-        return set()
-    for expected, actual in zip(selected, output_subs):
-        want = (getattr(expected, "language", None) or "").lower()
-        have = ((actual.get("tags") or {}).get("language") or "").lower()
-        if want and want != "und" and want != have:
-            return set()
     return {stream.input_index for stream in selected}
 
 
@@ -1285,16 +1268,11 @@ async def process_job(client: httpx.AsyncClient, job: dict) -> None:  # noqa: C9
 
         if not job.get("force", False) and await _validate_output(output_path, duration):
             message = f"Output already present at {output_path}; skipping encode"
-            selection_builder = _make_builder(analysis, playback_target, output_path)
-            existing_analysis = await asyncio.to_thread(probe_file, output_path)
-            sidecars = await _extract_text_subtitles(
-                playback_target,
-                output_path,
-                analysis,
-                skip_stream_indices=_verified_embedded_input_indices(
-                    selection_builder, existing_analysis
-                ),
-            )
+            # Skip nothing here: we cannot tell which source track an existing
+            # output embeds (a plain and an SDH track of one language probe
+            # alike), and a wrong skip would lose a track the delete gate then
+            # counts as preserved. A duplicate sidecar is the safe failure.
+            sidecars = await _extract_text_subtitles(playback_target, output_path, analysis)
             compliance = await _probe_output_compliance(output_path)
             subtitle_report = await _subtitle_report(
                 playback_target, output_path, source_analysis=analysis, sidecars=sidecars
@@ -1325,6 +1303,7 @@ async def process_job(client: httpx.AsyncClient, job: dict) -> None:  # noqa: C9
         # Clean up any partial file left behind by a crashed/aborted attempt so
         # ffmpeg never appends to stale data.
         writing_path.unlink(missing_ok=True)
+        _legacy_temporary_output_path(output_path).unlink(missing_ok=True)
         builder = _make_builder(analysis, playback_target, writing_path)
         try:
             command = builder.build()
