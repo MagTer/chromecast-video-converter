@@ -27,7 +27,11 @@ dev = [
     "black==26.5.1",
     "mypy==2.3.0",
     "types-requests==2.33.0.20260712",
-    "fakeredis==2.36.2",
+    # redis is unpinned above, so fakeredis must track it. fakeredis <= 2.40.0
+    # crashes on redis 8.2.0 (AttributeError '__closure__' in
+    # fakeredis/_client_setup.py); 2.41.0 passes the suite on redis 8.0.1
+    # (the orchestrator image's pin), 8.1.0 and 8.2.0 (measured 2026-12-02).
+    "fakeredis==2.41.0",
     "pytest-asyncio==1.4.0",
     "httpx==0.28.1"
 ]
