@@ -62,7 +62,29 @@ function Write-WatchdogLog([string]$Message) {
     }
 }
 
-$StatePath = Join-Path (Split-Path -Parent $LogPath) "gpu_watchdog.docker-restart"
+# Single-instance lock. The .vbs launcher does not wait for this script, so
+# Task Scheduler can start a new run while a Docker Desktop restart (which can
+# take > 5 min) is still in progress; that run would misreport "docker
+# unreachable" or force-recreate the container during the grace period. Hold
+# an exclusive handle for the whole run: the OS releases it when the process
+# exits, so a crash can never leave a stale lock.
+$StateDir = Split-Path -Parent $LogPath
+if ($StateDir -and -not (Test-Path -LiteralPath $StateDir)) {
+    New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
+}
+try {
+    $script:InstanceLock = [System.IO.File]::Open(
+        (Join-Path $StateDir "gpu_watchdog.lock"),
+        [System.IO.FileMode]::OpenOrCreate,
+        [System.IO.FileAccess]::ReadWrite,
+        [System.IO.FileShare]::None
+    )
+} catch {
+    # Another run is active; it owns recovery.
+    exit 0
+}
+
+$StatePath = Join-Path $StateDir "gpu_watchdog.docker-restart"
 # Signature of a stale Docker Desktop CDI spec (see .DESCRIPTION).
 $StaleCdiPattern = "failed to fulfil mount request.*/usr/lib/wsl/drivers/"
 
