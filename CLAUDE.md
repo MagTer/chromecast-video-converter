@@ -199,3 +199,15 @@ Refer to `docs/02_ai_agent_process.md` for the broader collaboration workflow.
   missing, stopped, or unhealthy (see `docs/user/02_configuration.md`).
   Telemetry older than `WORKER_TELEMETRY_STALE_SECONDS` (90 s) is now reported
   stale so the dashboard shows `worker offline` instead of a stale "ready".
+- **Stale NVIDIA CDI spec after a driver update (2026-12-13 → found
+  2026-12-16)**: `gpu-ffmpeg` sat in `Created` for 3 days with `failed to
+  fulfil mount request: open /usr/lib/wsl/drivers/nvhdci.inf_amd64_35e0…/NvFBC.dll:
+  no such file or directory`. Docker Desktop's `/var/run/cdi/nvidia.yaml`
+  (in its VM, generated 2026-12-11) still pointed at the previous driver-store
+  folder after the host driver moved to 621.47 (new folder `…87757f777…`); the
+  old folder was left with only `nvcubins.bin`. Recreating the container is
+  useless here (the watchdog tried ~870 times); `docker desktop restart`
+  regenerated the spec and the worker came straight back. The watchdog now
+  matches that error and restarts Docker Desktop itself, rate-limited to once
+  per hour because it restarts every container on the host. To inspect the
+  VM: `docker run --rm --privileged --pid=host alpine:3 nsenter -t 1 -m -- sh`.

@@ -17,6 +17,16 @@
     — when something is actually wrong. It always exits 0 so the scheduled task
     never reports a failure.
 
+    Recreating the container does not help when Docker Desktop's generated CDI
+    spec (/var/run/cdi/nvidia.yaml inside its VM) is stale: after a host NVIDIA
+    driver update it still points at the previous driver-store folder under
+    /usr/lib/wsl/drivers, so every create fails with "failed to fulfil mount
+    request: open /usr/lib/wsl/drivers/...: no such file or directory"
+    (observed 2026-12-13, down 3 days). Only a Docker Desktop restart
+    regenerates the spec, so on that signature the watchdog runs
+    `docker desktop restart` — at most once per -DockerRestartCooldownMinutes,
+    because it restarts every container on the host, not just gpu-ffmpeg.
+
     Note: this will also revive a container an operator stopped by hand. If you
     want gpu-ffmpeg to stay stopped, disable the scheduled task first.
 #>
@@ -24,7 +34,9 @@
 param(
     [string]$Service = "gpu-ffmpeg",
     [string]$ComposeFile,
-    [string]$LogPath
+    [string]$LogPath,
+    [int]$DockerRestartCooldownMinutes = 60,
+    [switch]$NoDockerRestart
 )
 
 # Native commands (docker) report failure through $LASTEXITCODE and write
@@ -48,53 +60,110 @@ function Write-WatchdogLog([string]$Message) {
     }
 }
 
-# Resolve the container id from compose so a project/service rename cannot
-# desync the watchdog from the real container name. Capture output before
-# filtering: piping a native command straight into Select-Object -First can
-# close the pipeline early and report a bogus non-zero exit code.
-$psOutput = & docker compose -f $ComposeFile ps -a -q $Service 2>$null
-$psExit = $LASTEXITCODE
-$container = ($psOutput | Where-Object { $_ } | Select-Object -First 1)
-if ($psExit -ne 0) {
-    Write-WatchdogLog "docker compose ps failed (exit $psExit)"
-    exit 0
-}
+$StatePath = Join-Path (Split-Path -Parent $LogPath) "gpu_watchdog.docker-restart"
+# Signature of a stale Docker Desktop CDI spec (see .DESCRIPTION).
+$StaleCdiPattern = "failed to fulfil mount request.*/usr/lib/wsl/drivers/"
 
-$needsRecovery = $false
-$reason = ""
-
-if (-not $container) {
-    $needsRecovery = $true
-    $reason = "container not found"
-} else {
+# Returns $null when the service is fine, otherwise @{ Reason; Error; Fatal }.
+function Get-ServiceProblem {
+    # Resolve the container id from compose so a project/service rename cannot
+    # desync the watchdog from the real container name. Capture output before
+    # filtering: piping a native command straight into Select-Object -First can
+    # close the pipeline early and report a bogus non-zero exit code.
+    $psOutput = & docker compose -f $ComposeFile ps -a -q $Service 2>$null
+    $psExit = $LASTEXITCODE
+    $container = ($psOutput | Where-Object { $_ } | Select-Object -First 1)
+    if ($psExit -ne 0) {
+        return @{ Reason = "docker compose ps failed (exit $psExit)"; Error = ""; Fatal = $true }
+    }
+    if (-not $container) {
+        return @{ Reason = "container not found"; Error = ""; Fatal = $false }
+    }
     $state = & docker inspect -f "{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.Error}}" $container 2>$null
     $inspectExit = $LASTEXITCODE
     $state = ($state | Where-Object { $_ } | Select-Object -First 1)
     if ($inspectExit -ne 0 -or -not $state) {
-        $needsRecovery = $true
-        $reason = "docker inspect failed"
-    } else {
-        $parts = $state.Split("|")
-        $running = $parts[0]
-        $health = $parts[1]
-        $stateError = if ($parts.Length -ge 3) { $parts[2] } else { "" }
-        if ($running -ne "true") {
-            $needsRecovery = $true
-            $reason = "not running"
-        } elseif ($health -eq "unhealthy") {
-            $needsRecovery = $true
-            $reason = "unhealthy"
-        } elseif ($stateError) {
-            $needsRecovery = $true
-            $reason = "state error: $stateError"
-        }
+        return @{ Reason = "docker inspect failed"; Error = ""; Fatal = $false }
     }
+    $parts = $state.Split("|", 3)
+    $stateError = if ($parts.Length -ge 3) { $parts[2] } else { "" }
+    if ($parts[0] -ne "true") { return @{ Reason = "not running"; Error = $stateError; Fatal = $false } }
+    if ($parts[1] -eq "unhealthy") { return @{ Reason = "unhealthy"; Error = $stateError; Fatal = $false } }
+    if ($stateError) { return @{ Reason = "state error: $stateError"; Error = $stateError; Fatal = $false } }
+    return $null
 }
 
-if (-not $needsRecovery) { exit 0 }
+function Invoke-Recreate {
+    Write-WatchdogLog "running docker compose up -d --force-recreate $Service"
+    $output = & docker compose -f $ComposeFile up -d --force-recreate $Service 2>&1
+    $code = $LASTEXITCODE
+    $text = ($output | ForEach-Object { "$_" }) -join " "
+    Write-WatchdogLog "recovery exit=${code} output: $text"
+    return @{ Code = $code; Output = $text }
+}
 
-Write-WatchdogLog "recovering $Service ($reason); running docker compose up -d --force-recreate"
-$output = & docker compose -f $ComposeFile up -d --force-recreate $Service 2>&1
-$code = $LASTEXITCODE
-Write-WatchdogLog ("recovery exit=$code output: " + ($output -join " "))
+function Test-DockerRestartAllowed {
+    if ($NoDockerRestart) { return $false }
+    if (-not (Test-Path -LiteralPath $StatePath)) { return $true }
+    try {
+        $raw = (Get-Content -LiteralPath $StatePath -Raw).Trim()
+        $last = [DateTime]::Parse($raw, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+    } catch {
+        return $true
+    }
+    return ((Get-Date) - $last).TotalMinutes -ge $DockerRestartCooldownMinutes
+}
+
+# Restart Docker Desktop and wait for the engine; returns $true when it is up.
+function Restart-DockerDesktop {
+    # Record the attempt first so a restart that hangs or fails still counts
+    # toward the cooldown.
+    try { Set-Content -LiteralPath $StatePath -Value (Get-Date).ToString("o") } catch { }
+    Write-WatchdogLog "stale NVIDIA CDI spec detected; running docker desktop restart"
+    $output = & docker desktop restart 2>&1
+    $code = $LASTEXITCODE
+    Write-WatchdogLog ("docker desktop restart exit=${code} output: " + (($output | ForEach-Object { "$_" }) -join " "))
+    if ($code -ne 0) { return $false }
+    for ($i = 0; $i -lt 60; $i++) {
+        Start-Sleep -Seconds 5
+        & docker info --format "{{.ServerVersion}}" 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { return $true }
+    }
+    Write-WatchdogLog "docker engine not reachable 5 min after restart"
+    return $false
+}
+
+$problem = Get-ServiceProblem
+if (-not $problem) { exit 0 }
+if ($problem.Fatal) {
+    Write-WatchdogLog $problem.Reason
+    exit 0
+}
+
+Write-WatchdogLog "recovering $Service ($($problem.Reason))"
+$staleCdi = $problem.Error -match $StaleCdiPattern
+if (-not $staleCdi) {
+    $result = Invoke-Recreate
+    if ($result.Code -eq 0) { exit 0 }
+    $staleCdi = $result.Output -match $StaleCdiPattern
+}
+if (-not $staleCdi) { exit 0 }
+
+if (-not (Test-DockerRestartAllowed)) {
+    Write-WatchdogLog "stale NVIDIA CDI spec detected but Docker Desktop restart skipped (disabled or within ${DockerRestartCooldownMinutes} min cooldown)"
+    exit 0
+}
+if (-not (Restart-DockerDesktop)) { exit 0 }
+
+# The engine restarts gpu-ffmpeg itself (restart: unless-stopped); give it a
+# moment and only recreate if it did not come back, so a job it already picked
+# up is not killed.
+Start-Sleep -Seconds 30
+$problem = Get-ServiceProblem
+if (-not $problem) {
+    Write-WatchdogLog "$Service running after Docker Desktop restart"
+    exit 0
+}
+Write-WatchdogLog "$Service still down after Docker Desktop restart ($($problem.Reason))"
+Invoke-Recreate | Out-Null
 exit 0
