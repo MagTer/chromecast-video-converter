@@ -6,7 +6,7 @@
     Docker's `restart: unless-stopped` policy only restarts a container when its
     process exits, and never restarts an unhealthy one. When the NVIDIA runtime
     prestart hook crashes while Docker creates the container (observed
-    2026-10-22, see CLAUDE.md "GPU device loss") the container stays down until
+    2026-10-22, see AGENTS.md "GPU device loss") the container stays down until
     someone acts, and the worker's own GPU-loss self-heal cannot help because
     recovery needs a restart from outside the container.
 
@@ -14,8 +14,10 @@
     docs/user/02_configuration.md) and it recreates gpu-ffmpeg whenever the
     container is missing, stopped, or unhealthy. It is idempotent and cheap:
     one `docker inspect` per run, and it only acts — and only writes to the log
-    — when something is actually wrong. It always exits 0 so the scheduled task
-    never reports a failure.
+    — when something is actually wrong. If Docker itself is unreachable (e.g.
+    Docker Desktop not started) it logs that once and again when Docker is back,
+    not on every run. It always exits 0 so the scheduled task never reports a
+    failure.
 
     Recreating the container does not help when Docker Desktop's generated CDI
     spec (/var/run/cdi/nvidia.yaml inside its VM) is stale: after a host NVIDIA
@@ -134,11 +136,21 @@ function Restart-DockerDesktop {
 }
 
 $problem = Get-ServiceProblem
-if (-not $problem) { exit 0 }
-if ($problem.Fatal) {
-    Write-WatchdogLog $problem.Reason
+# Docker unreachable (e.g. Docker Desktop not started): log the transition
+# once, not every 5-minute run, and log again when it comes back.
+$DockerDownPath = Join-Path (Split-Path -Parent $LogPath) "gpu_watchdog.docker-down"
+if ($problem -and $problem.Fatal) {
+    if (-not (Test-Path -LiteralPath $DockerDownPath)) {
+        Write-WatchdogLog "$($problem.Reason); docker unreachable, will log again when it is back"
+        try { Set-Content -LiteralPath $DockerDownPath -Value (Get-Date).ToString("o") } catch { }
+    }
     exit 0
 }
+if (Test-Path -LiteralPath $DockerDownPath) {
+    Remove-Item -LiteralPath $DockerDownPath -ErrorAction SilentlyContinue
+    Write-WatchdogLog "docker reachable again"
+}
+if (-not $problem) { exit 0 }
 
 Write-WatchdogLog "recovering $Service ($($problem.Reason))"
 $staleCdi = $problem.Error -match $StaleCdiPattern

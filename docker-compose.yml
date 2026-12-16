@@ -53,7 +53,7 @@ services:
     image: chromecast-video-converter/gpu-ffmpeg:dev
     gpus: all
     # Recreate-with-fresh-mapping safety net: a host driver/Docker update can
-    # leave a running container without /dev/nvidia* (see CLAUDE.md "GPU device
+    # leave a running container without /dev/nvidia* (see AGENTS.md "GPU device
     # loss"). The worker exits after sustained failed GPU probes and this policy
     # brings it back; the healthcheck surfaces the state in `docker ps`.
     # Caveat: the policy restarts on process exit only. If the NVIDIA runtime

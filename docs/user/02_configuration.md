@@ -82,7 +82,7 @@ Workers stream telemetry to `/api/workers/telemetry` (GPU names, NVENC capabilit
 
 ### GPU worker watchdog
 
-`restart: unless-stopped` and the worker's own GPU-loss self-heal both depend on Docker successfully *starting* the container. If the NVIDIA runtime hook crashes at container-create time (observed 2026-10-22), the container stays down and nothing inside it can recover. `scripts/gpu_watchdog.ps1` is the external recovery: it checks the `gpu-ffmpeg` container once per run and, if it is missing, stopped, or unhealthy, runs `docker compose up -d --force-recreate gpu-ffmpeg`. It is idempotent, always exits 0, and only writes to `data/gpu_watchdog.log` when it acts. Register it from Task Scheduler to run every 5 minutes:
+`restart: unless-stopped` and the worker's own GPU-loss self-heal both depend on Docker successfully *starting* the container. If the NVIDIA runtime hook crashes at container-create time (observed 2026-10-22), the container stays down and nothing inside it can recover. `scripts/gpu_watchdog.ps1` is the external recovery: it checks the `gpu-ffmpeg` container once per run and, if it is missing, stopped, or unhealthy, runs `docker compose up -d --force-recreate gpu-ffmpeg`. It is idempotent, always exits 0, and only writes to `data/gpu_watchdog.log` when it acts. If Docker itself is unreachable (e.g. Docker Desktop not started) it logs that once and again when Docker is back, rather than on every run; the state lives in `data/gpu_watchdog.docker-down`. Register it from Task Scheduler to run every 5 minutes:
 
 ```powershell
 $action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument '//B "C:\Development\chromecast-video-converter\scripts\gpu_watchdog.vbs"'
@@ -129,16 +129,23 @@ consequences you should understand before deploying:
 
 ### Hardening checklist
 
-1. **Bind to a specific interface.** The default compose mapping
-   (`"9000:9000"`) listens on all interfaces. Restrict it:
+1. **Keep the interface binding narrow.** The default compose mapping is
+   `"127.0.0.1:9000:9000"`: the dashboard/API is reachable only from the
+   Docker host itself (the other services reach it over the compose network,
+   which the binding does not affect). To use the dashboard from another
+   device on your LAN you must widen it yourself, preferably to one interface
+   rather than all of them:
 
    ```yaml
    services:
      orchestrator:
        ports:
-         - "127.0.0.1:9000:9000"   # localhost only
-         # or "192.168.1.10:9000:9000" for one LAN interface
+         - "192.168.1.10:9000:9000"   # one LAN interface
+         # "9000:9000" would listen on every interface
    ```
+
+   Widening it re-exposes the unauthenticated, destructive API described
+   above to everything that can reach that interface.
 
 2. **Never port-forward 9000** from your router or expose it via a public
    reverse proxy without authentication.
