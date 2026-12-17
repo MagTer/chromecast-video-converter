@@ -248,3 +248,32 @@ def test_flaky_pre_job_gpu_check_is_rechecked(monkeypatch):
     assert ready is True
     assert statuses == []
     assert not shutdown_set
+
+
+def test_telemetry_loop_marks_gpu_seen_on_first_good_probe(monkeypatch):
+    probes = iter([{"available": False}, {"available": True}])
+
+    def fake_snapshot():
+        return next(probes, {"available": True})
+
+    async def fake_publish(*args, **kwargs):  # noqa: ARG001
+        return None
+
+    monkeypatch.setattr(worker, "snapshot_gpu_state", fake_snapshot)
+    monkeypatch.setattr(worker, "publish_worker_telemetry", fake_publish)
+
+    async def run_loop():
+        shutdown = asyncio.Event()
+        gpu_seen = asyncio.Event()
+        task = asyncio.create_task(
+            worker.telemetry_loop(None, "worker-1", shutdown, interval=0, gpu_seen=gpu_seen)
+        )
+        # main() claims no job until this is set, so a restart onto a host
+        # without a working GPU fails nothing.
+        await asyncio.wait_for(gpu_seen.wait(), timeout=5)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        return shutdown.is_set()
+
+    assert asyncio.run(run_loop()) is False

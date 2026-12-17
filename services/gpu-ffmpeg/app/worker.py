@@ -861,6 +861,7 @@ async def telemetry_loop(
     worker_id: str,
     shutdown: asyncio.Event,
     interval: float | None = None,
+    gpu_seen: asyncio.Event | None = None,
 ) -> None:
     """Publish GPU telemetry and self-heal a lost GPU device mapping.
 
@@ -874,6 +875,10 @@ async def telemetry_loop(
     finishes first, and without a heartbeat the orchestrator's dead-worker
     reaper would fail that live job after WORKER_TELEMETRY_STALE_SECONDS.
     main() cancels this task once it exits.
+
+    ``gpu_seen`` is set on the first successful probe; main() claims no job
+    before that, so a worker restarted onto a host whose GPU never comes back
+    does not fail one queued job per restart.
     """
     sleep_for = interval if interval is not None else max(GPU_TELEMETRY_INTERVAL, 5)
     unavailable_streak = 0
@@ -883,6 +888,8 @@ async def telemetry_loop(
             await publish_worker_telemetry(client, worker_id, gpu_state)
             if gpu_state.get("available"):
                 unavailable_streak = 0
+                if gpu_seen is not None:
+                    gpu_seen.set()
             else:
                 unavailable_streak += 1
                 if (
@@ -1513,9 +1520,23 @@ async def main() -> None:
     async with httpx.AsyncClient(base_url=ORCHESTRATOR_URL, timeout=30.0) as client:
         shutdown = asyncio.Event()
         SHUTDOWN_REQUESTED = shutdown
-        telemetry_task = asyncio.create_task(telemetry_loop(client, WORKER_ID, shutdown))
+        gpu_seen = asyncio.Event()
+        telemetry_task = asyncio.create_task(
+            telemetry_loop(client, WORKER_ID, shutdown, gpu_seen=gpu_seen)
+        )
+        waiting_logged = False
         try:
             while not shutdown.is_set():
+                if not gpu_seen.is_set():
+                    # Claim nothing until a probe has seen the GPU: a restart
+                    # onto a host whose GPU is still gone must not fail a job.
+                    if not waiting_logged:
+                        LOGGER.info(
+                            "Worker %s waiting for a working GPU before claiming jobs", WORKER_ID
+                        )
+                        waiting_logged = True
+                    await asyncio.sleep(1)
+                    continue
                 paused, reason = await queue_paused(client)
                 if paused:
                     if reason != last_pause_reason:

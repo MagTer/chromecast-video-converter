@@ -20,8 +20,10 @@
     resort. A run that cannot decide (health still "starting", or
     `docker inspect` failing three times in a row) does nothing and leaves the
     decision to the next run. It is idempotent and cheap:
-    one `docker inspect` per run, and it only acts — and only writes to the log
-    — when something is actually wrong. If Docker itself is unreachable (e.g.
+    one `docker compose ps` and normally one `docker inspect` per run (retried up
+    to three times on failure). It acts only when something is wrong, and logs
+    only actions and state changes (problem found, unhealthy, recovered, Docker
+    unreachable or back, a restart becoming blocked), each once. If Docker itself is unreachable (e.g.
     Docker Desktop not started) it logs that once and again when Docker is back,
     not on every run. It always exits 0 so the scheduled task never reports a
     failure.

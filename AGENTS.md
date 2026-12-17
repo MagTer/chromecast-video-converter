@@ -202,14 +202,17 @@ You can simulate a worker over the API alone: claim with `GET /api/jobs/next?wor
   healthcheck marks the container unhealthy in `docker ps` only while an
   in-flight job delays that exit (the restart resets health to `starting`);
   otherwise the rising restart count is the visible sign. A GPU check at the
-  start of a job that fails twice, 5 s apart, also requests the exit, so the worker fails that one job
-  rather than every queued job during the 60–90 s window. The exit happens between
+  start of a job that fails twice, 5 s apart, fails that job and requests the
+  exit. After any (re)start the worker claims no job until a telemetry probe
+  has seen a working GPU, so a lost GPU costs at most the one job in flight
+  when it disappeared, even if the restart does not bring the GPU back. The exit happens between
   jobs: an in-flight encode (which may survive a merely flaky probe) finishes
   first, and the telemetry loop keeps publishing until then so the dead-worker
   reaper does not fail the live job after 90 s. Side effect: on a host where
-  the GPU never appears (no NVIDIA toolkit, wrong runtime) the worker now exits
-  and is restarted every 60–90 s instead of idling with the GPU reported
-  unavailable; `docker ps` shows the restarts.
+  the GPU never appears (no NVIDIA toolkit, wrong runtime) the worker claims no
+  jobs (verify and delete jobs wait too), exits after the probe threshold and is
+  restarted every 60–90 s instead of idling with the GPU reported unavailable;
+  `docker ps` shows the restarts.
 - **The GPU self-heal can itself fail (2026-10-22)**: the exit above worked as
   designed — the worker logged 3 consecutive failed `nvidia-smi` probes and
   shut down — but the *restart* never completed. Docker's prestart hook
