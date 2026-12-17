@@ -127,13 +127,17 @@ You can simulate a worker over the API alone: claim with `GET /api/jobs/next?wor
   None` and queued a verify (roughly one per conversion). The verdict itself
   *is* persisted on completion (`sync_entry_from_job`) — the verify was
   redundant and accumulated because the single worker only served converts.
-  Fixes: (1) the worker encodes to `X-chromecast.mp4.part` and atomically
+  Fixes: (1) the worker encodes to `X-chromecast.part.mp4` and atomically
   `os.replace`s it after `_validate_output` (the scanner ignores the `.part`
-  name, and the trailing `.part` also keeps Jellyfin from treating the
-  in-progress file as a video), and (2) `record_library_entry` keeps
-  `converting` and skips the verify
+  name), and (2) `record_library_entry` keeps `converting` and skips the verify
   while `JobManager.active_job_for_path` reports an in-flight convert job.
   Legacy queued verify jobs are harmless — do not bulk-XDEL in-flight work.
+- **In-progress name moved to `X-chromecast.mp4.part` (2026-09-27)**: Jellyfin
+  listed `X-chromecast.part.mp4` as a playable video while ffmpeg was still
+  writing it. The trailing `.part` removes the video extension (the builder
+  passes `-f mp4` because ffmpeg can no longer infer the muxer), and the
+  scanner still ignores it by its `-chromecast` stem and `.part` suffix. The
+  worker also deletes a leftover `X-chromecast.part.mp4` before encoding.
 - **HDR tonemap fixes (2026-09-15)**: (1) `_build_filter_chain` now scales to
   the target size *before* the `zscale`/`tonemap` chain, so odd source
   dimensions (e.g. a 1329×720 HDR file) no longer abort zscale with "image
@@ -181,13 +185,17 @@ You can simulate a worker over the API alone: claim with `GET /api/jobs/next?wor
   `--force-recreate` both re-run the NVIDIA runtime hooks and restore the
   mapping (verified `nvidia-smi -L` before/after a restart). The worker's
   telemetry loop exits after `GPU_UNAVAILABLE_RESTART_THRESHOLD` (default 3,
-  ~90 s at the 30 s telemetry interval) consecutive failed probes so
+  an integer >= 1; invalid values fall back to 3 with an error log) consecutive
+  failed probes — 60–90 s after GPU loss at the 30 s telemetry interval — so
   `restart: unless-stopped` re-runs the hooks with a fresh mapping. Manual
   recovery: `docker compose up -d --force-recreate gpu-ffmpeg`. A `nvidia-smi`
   healthcheck surfaces the state in `docker ps`. The exit happens between
   jobs: an in-flight encode (which may survive a merely flaky probe) finishes
   first, and the telemetry loop keeps publishing until then so the dead-worker
-  reaper does not fail the live job after 90 s.
+  reaper does not fail the live job after 90 s. Side effect: on a host where
+  the GPU never appears (no NVIDIA toolkit, wrong runtime) the worker now exits
+  and is restarted every 60–90 s instead of idling with the GPU reported
+  unavailable; `docker ps` shows the restarts.
 - **The GPU self-heal can itself fail (2026-10-22)**: the exit above worked as
   designed — the worker logged 3 consecutive failed `nvidia-smi` probes and
   shut down — but the *restart* never completed. Docker's prestart hook

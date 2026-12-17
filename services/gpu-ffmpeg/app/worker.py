@@ -191,7 +191,34 @@ GPU_TELEMETRY_INTERVAL = int(os.environ.get("GPU_TELEMETRY_INTERVAL", "30"))
 # already-running container; only a restart re-runs the NVIDIA runtime hooks
 # and restores it. After this many consecutive failed GPU probes the worker
 # exits so `restart: unless-stopped` brings it back with a fresh mapping.
-GPU_UNAVAILABLE_RESTART_THRESHOLD = int(os.environ.get("GPU_UNAVAILABLE_RESTART_THRESHOLD", "3"))
+DEFAULT_GPU_UNAVAILABLE_RESTART_THRESHOLD = 3
+
+
+def _parse_restart_threshold(raw: str | None) -> int:
+    """Validate GPU_UNAVAILABLE_RESTART_THRESHOLD (integer >= 1).
+
+    An invalid value must not crash the worker at import (that would put the
+    container in a restart loop), so it falls back to the default with an error.
+    """
+    if raw is None or not raw.strip():
+        return DEFAULT_GPU_UNAVAILABLE_RESTART_THRESHOLD
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        value = 0
+    if value < 1:
+        LOGGER.error(
+            "Invalid GPU_UNAVAILABLE_RESTART_THRESHOLD=%r (must be an integer >= 1); using %d",
+            raw,
+            DEFAULT_GPU_UNAVAILABLE_RESTART_THRESHOLD,
+        )
+        return DEFAULT_GPU_UNAVAILABLE_RESTART_THRESHOLD
+    return value
+
+
+GPU_UNAVAILABLE_RESTART_THRESHOLD = _parse_restart_threshold(
+    os.environ.get("GPU_UNAVAILABLE_RESTART_THRESHOLD")
+)
 LANGUAGE_PREFERENCES: tuple[str, ...] = DEFAULT_LANGUAGE_PREFERENCES
 # Keep in sync with the "chromecast" profile in the orchestrator's
 # DEFAULT_CONFIG (services/orchestrator/app/config.py).

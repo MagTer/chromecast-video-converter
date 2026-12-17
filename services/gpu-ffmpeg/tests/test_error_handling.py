@@ -131,6 +131,19 @@ def test_run_conversion_handles_missing_binary(monkeypatch):
     assert logs == ["ffmpeg not found"]
 
 
+def test_restart_threshold_accepts_positive_integers():
+    assert worker._parse_restart_threshold("5") == 5
+    assert worker._parse_restart_threshold(" 1 ") == 1
+    assert worker._parse_restart_threshold(None) == 3
+    assert worker._parse_restart_threshold("") == 3
+
+
+def test_restart_threshold_falls_back_on_invalid_values():
+    # Non-integers and values below 1 must not crash the worker at import.
+    for raw in ("abc", "2.5", "0", "-3"):
+        assert worker._parse_restart_threshold(raw) == 3
+
+
 def test_telemetry_loop_self_heals_sustained_gpu_loss(monkeypatch):
     calls = {"count": 0}
 
