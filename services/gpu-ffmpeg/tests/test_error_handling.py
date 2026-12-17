@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).parents[1]))
@@ -277,3 +278,150 @@ def test_telemetry_loop_marks_gpu_seen_on_first_good_probe(monkeypatch):
         return shutdown.is_set()
 
     assert asyncio.run(run_loop()) is False
+
+
+class _FakeDev:
+    """Stand-in for Path("/dev") whose glob finds leftover NVIDIA device nodes."""
+
+    def glob(self, pattern):  # noqa: ARG002
+        return [Path("/dev/nvidia0")]
+
+
+def _ffmpeg_lists_nvenc(cmd, **kwargs):  # noqa: ARG001
+    if cmd[0] == "ffmpeg":
+        listing = {"-hwaccels": "cuda\n", "-encoders": " V..... h264_nvenc\n"}.get(cmd[-1], "")
+        return subprocess.CompletedProcess(cmd, 0, stdout=listing, stderr="")
+    raise AssertionError(f"unexpected command {cmd}")
+
+
+def test_gpu_unavailable_when_nvidia_smi_fails_but_device_nodes_remain(monkeypatch):
+    # After a host driver update NVML can fail while /dev/nvidia0 still exists
+    # and the ffmpeg build still lists NVENC; that must not count as a GPU.
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "nvidia-smi":
+            raise subprocess.CalledProcessError(
+                9,
+                cmd,
+                output="",
+                stderr="Failed to initialize NVML: Driver/library version mismatch\n",
+            )
+        return _ffmpeg_lists_nvenc(cmd, **kwargs)
+
+    monkeypatch.setattr(worker.subprocess, "run", fake_run)
+    monkeypatch.setattr(worker, "Path", lambda _path: _FakeDev())
+
+    state = worker.snapshot_gpu_state()
+
+    assert state["available"] is False
+    assert state["devices"] == ["nvidia0"]
+    assert "Driver/library version mismatch" in state["message"]
+
+
+def test_gpu_unavailable_when_nvidia_smi_times_out(monkeypatch):
+    seen_timeouts = []
+
+    def fake_run(cmd, **kwargs):
+        seen_timeouts.append(kwargs.get("timeout"))
+        if cmd[0] == "nvidia-smi":
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        return _ffmpeg_lists_nvenc(cmd, **kwargs)
+
+    monkeypatch.setattr(worker.subprocess, "run", fake_run)
+    monkeypatch.setattr(worker, "Path", lambda _path: _FakeDev())
+
+    state = worker.snapshot_gpu_state()
+
+    assert state["available"] is False
+    assert "nvidia-smi probe failed" in state["message"]
+    # Every probe command is bounded, not only nvidia-smi.
+    assert seen_timeouts and all(
+        t == worker.GPU_PROBE_COMMAND_TIMEOUT_SECONDS for t in seen_timeouts
+    )
+
+
+def test_gpu_available_when_nvidia_smi_lists_a_gpu(monkeypatch):
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "nvidia-smi":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="NVIDIA GeForce RTX 3060\n", stderr=""
+            )
+        return _ffmpeg_lists_nvenc(cmd, **kwargs)
+
+    monkeypatch.setattr(worker.subprocess, "run", fake_run)
+
+    state = worker.snapshot_gpu_state()
+
+    assert state["available"] is True
+    assert state["devices"] == ["NVIDIA GeForce RTX 3060"]
+
+
+def test_hung_gpu_probe_does_not_block_the_event_loop(monkeypatch):
+    release = threading.Event()
+
+    def hung_snapshot():
+        release.wait(timeout=10)
+        return {"available": True}
+
+    monkeypatch.setattr(worker, "snapshot_gpu_state", hung_snapshot)
+    monkeypatch.setattr(worker, "GPU_PROBE_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(worker, "_GPU_PROBE_BUSY", threading.Event())
+
+    async def run():
+        ticks = 0
+
+        async def ticker():
+            nonlocal ticks
+            while True:
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        ticking = asyncio.create_task(ticker())
+        first = await worker.probe_gpu_state()
+        # The stuck probe thread is not piled onto: the next call reports at once.
+        second = await worker.probe_gpu_state()
+        ticking.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await ticking
+        return first, second, ticks
+
+    try:
+        first, second, ticks = asyncio.run(run())
+    finally:
+        release.set()
+
+    assert first["available"] is False
+    assert "hung" in first["message"]
+    assert second["available"] is False
+    assert second["message"] == "previous GPU probe still hung"
+    assert ticks > 5
+
+
+def test_hung_gpu_probes_count_toward_restart(monkeypatch):
+    release = threading.Event()
+
+    def hung_snapshot():
+        release.wait(timeout=10)
+        return {"available": True}
+
+    async def fake_publish(*args, **kwargs):  # noqa: ARG001
+        return None
+
+    monkeypatch.setattr(worker, "snapshot_gpu_state", hung_snapshot)
+    monkeypatch.setattr(worker, "publish_worker_telemetry", fake_publish)
+    monkeypatch.setattr(worker, "GPU_PROBE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(worker, "GPU_UNAVAILABLE_RESTART_THRESHOLD", 3)
+    monkeypatch.setattr(worker, "_GPU_PROBE_BUSY", threading.Event())
+
+    async def run_loop():
+        shutdown = asyncio.Event()
+        task = asyncio.create_task(worker.telemetry_loop(None, "worker-1", shutdown, interval=0))
+        await asyncio.wait_for(shutdown.wait(), timeout=5)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        return shutdown.is_set()
+
+    try:
+        assert asyncio.run(run_loop()) is True
+    finally:
+        release.set()

@@ -195,8 +195,12 @@ You can simulate a worker over the API alone: claim with `GET /api/jobs/next?wor
   mapping (verified `nvidia-smi -L` before/after a restart). After
   `GPU_UNAVAILABLE_RESTART_THRESHOLD` (default 3, an integer >= 1; invalid
   values fall back to 3 with an error log) consecutive failed probes of the
-  telemetry loop, the loop requests shutdown and the *worker process* exits —
-  60–90 s after GPU loss at the 30 s telemetry interval when idle — so
+  telemetry loop (a probe fails unless `nvidia-smi` itself lists a GPU within
+  10 s; leftover `/dev/nvidia*` nodes or an ffmpeg build listing NVENC do not
+  count, and a probe stuck past 25 s fails without blocking the event loop),
+  the loop requests shutdown and the *worker process* exits —
+  60–90 s after GPU loss at the 30 s telemetry interval when idle (up to
+  25 s more if a probe hangs) — so
   `restart: unless-stopped` re-runs the hooks with a fresh mapping. Manual
   recovery: `docker compose up -d --force-recreate gpu-ffmpeg`. A `nvidia-smi`
   healthcheck marks the container unhealthy in `docker ps` only while an

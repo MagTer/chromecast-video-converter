@@ -202,6 +202,15 @@ if GPU_TELEMETRY_INTERVAL > 45:
 SHUTDOWN_REQUESTED: asyncio.Event | None = None
 # Delay before re-probing a GPU that failed the pre-job check.
 GPU_RECHECK_DELAY_SECONDS = 5.0
+# Per-command timeout for the GPU probe (nvidia-smi and the ffmpeg capability
+# listings), same as the container healthcheck. A GPU in a bad state can make
+# nvidia-smi hang; a timed-out probe counts as an unavailable GPU.
+GPU_PROBE_COMMAND_TIMEOUT_SECONDS = 10
+# Budget for a whole probe as seen from the event loop. A probe can outlive its
+# subprocess timeouts (a child stuck in uninterruptible sleep cannot be reaped),
+# so the loop stops waiting after this and treats the GPU as unavailable. Kept
+# well below the 90 s staleness window so telemetry still goes out in time.
+GPU_PROBE_TIMEOUT_SECONDS = 25.0
 # A host driver/Docker update can invalidate the /dev/nvidia* mapping of an
 # already-running container; only a restart re-runs the NVIDIA runtime hooks
 # and restores it. After this many consecutive failed GPU probes the worker
@@ -337,7 +346,13 @@ FFPROBE_ANALYSIS_CMD = [
 ]
 
 
-def _probe_gpu_devices() -> tuple[list[str], list[str]]:
+def _probe_gpu_devices() -> tuple[list[str], list[str], bool]:
+    """List GPUs; the flag says whether nvidia-smi itself confirmed one.
+
+    Only a GPU that nvidia-smi lists counts as usable. Device nodes can outlive
+    a working driver (e.g. "Driver/library version mismatch" after a host driver
+    update), so the ``/dev/nvidia*`` names are a display fallback only.
+    """
     devices: list[str] = []
     errors: list[str] = []
     try:
@@ -346,21 +361,28 @@ def _probe_gpu_devices() -> tuple[list[str], list[str]]:
             check=True,
             capture_output=True,
             text=True,
+            timeout=GPU_PROBE_COMMAND_TIMEOUT_SECONDS,
         )
         for line in result.stdout.splitlines():
             name = line.strip()
             if name:
                 devices.append(name)
+        if not devices:
+            errors.append("nvidia-smi lists no GPU")
     except FileNotFoundError:
         errors.append("nvidia-smi not installed")
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or "").strip() or f"exit {exc.returncode}"
+        errors.append(f"nvidia-smi probe failed: {detail}")
     except subprocess.SubprocessError as exc:
         errors.append(f"nvidia-smi probe failed: {exc}")
 
+    confirmed = bool(devices)
     if not devices:
         for device in sorted(Path("/dev").glob("nvidia[0-9]*")):
             devices.append(device.name)
 
-    return devices, errors
+    return devices, errors, confirmed
 
 
 def _probe_ffmpeg_support() -> tuple[dict[str, Any], list[str]]:
@@ -379,6 +401,7 @@ def _probe_ffmpeg_support() -> tuple[dict[str, Any], list[str]]:
             check=True,
             capture_output=True,
             text=True,
+            timeout=GPU_PROBE_COMMAND_TIMEOUT_SECONDS,
         )
         support["cuda"] = any("cuda" == line.strip().lower() for line in result.stdout.splitlines())
     except subprocess.SubprocessError as exc:
@@ -390,6 +413,7 @@ def _probe_ffmpeg_support() -> tuple[dict[str, Any], list[str]]:
             check=True,
             capture_output=True,
             text=True,
+            timeout=GPU_PROBE_COMMAND_TIMEOUT_SECONDS,
         )
         support["nvenc"] = "h264_nvenc" in result.stdout
     except subprocess.SubprocessError as exc:
@@ -401,6 +425,7 @@ def _probe_ffmpeg_support() -> tuple[dict[str, Any], list[str]]:
             check=True,
             capture_output=True,
             text=True,
+            timeout=GPU_PROBE_COMMAND_TIMEOUT_SECONDS,
         )
         filters: set[str] = set()
         for line in result.stdout.splitlines():
@@ -419,11 +444,14 @@ def _probe_ffmpeg_support() -> tuple[dict[str, Any], list[str]]:
 
 
 def snapshot_gpu_state() -> dict[str, Any]:
-    devices, device_errors = _probe_gpu_devices()
+    """Probe the GPU synchronously. In the event loop use ``probe_gpu_state``."""
+    devices, device_errors, confirmed = _probe_gpu_devices()
     ffmpeg_support, ffmpeg_errors = _probe_ffmpeg_support()
     message_parts = device_errors + ffmpeg_errors
     message = "; ".join(message_parts)
-    available = bool(devices) and ffmpeg_support.get("cuda") and ffmpeg_support.get("nvenc")
+    # The ffmpeg listings only show what the build supports, not whether the
+    # GPU works right now; nvidia-smi is the runtime check.
+    available = bool(confirmed and ffmpeg_support.get("cuda") and ffmpeg_support.get("nvenc"))
     if not available and not message:
         message = "CUDA devices or NVENC encoder not detected"
     return {
@@ -435,6 +463,73 @@ def snapshot_gpu_state() -> dict[str, Any]:
         "checked_at": datetime.now(timezone.utc).isoformat(),
         "tonemap_cuda_available": bool(ffmpeg_support.get("tonemap_cuda")),
     }
+
+
+def _unavailable_gpu_state(message: str) -> dict[str, Any]:
+    return {
+        "available": False,
+        "devices": [],
+        "cuda_available": False,
+        "nvenc_available": False,
+        "message": message,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "tonemap_cuda_available": False,
+    }
+
+
+# Set while a GPU probe thread is still working; the thread clears it itself
+# before handing back its result (see probe_gpu_state).
+_GPU_PROBE_BUSY = threading.Event()
+
+
+async def probe_gpu_state() -> dict[str, Any]:
+    """Run ``snapshot_gpu_state`` without blocking the event loop.
+
+    The probe runs in a daemon thread: a nvidia-smi stuck in uninterruptible
+    sleep can block it past its subprocess timeout, and a daemon thread neither
+    stalls telemetry and the job loop nor keeps the process from exiting for
+    the GPU-loss restart. A probe that takes longer than
+    ``GPU_PROBE_TIMEOUT_SECONDS``, or whose predecessor is still stuck, reports
+    the GPU unavailable so it counts toward the restart threshold.
+    """
+    if _GPU_PROBE_BUSY.is_set():
+        return _unavailable_gpu_state("previous GPU probe still hung")
+
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[dict[str, Any]] = loop.create_future()
+
+    def _deliver(result: dict[str, Any] | None, error: BaseException | None) -> None:
+        if future.done():  # the caller stopped waiting
+            return
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(result or {})
+
+    def _run() -> None:
+        result: dict[str, Any] | None = None
+        error: BaseException | None = None
+        try:
+            result = snapshot_gpu_state()
+        except Exception as exc:  # noqa: BLE001
+            error = exc
+        _GPU_PROBE_BUSY.clear()
+        with suppress(RuntimeError):  # event loop already closed
+            loop.call_soon_threadsafe(_deliver, result, error)
+
+    _GPU_PROBE_BUSY.set()
+    threading.Thread(target=_run, name="gpu-probe", daemon=True).start()
+    try:
+        return await asyncio.wait_for(future, timeout=GPU_PROBE_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        LOGGER.error(
+            "GPU probe on %s did not finish within %ss; treating the GPU as unavailable",
+            WORKER_ID,
+            GPU_PROBE_TIMEOUT_SECONDS,
+        )
+        return _unavailable_gpu_state(
+            f"GPU probe hung for more than {GPU_PROBE_TIMEOUT_SECONDS:g}s"
+        )
 
 
 def require_gpu(gpu_state: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -884,7 +979,7 @@ async def telemetry_loop(
     unavailable_streak = 0
     while True:
         try:
-            gpu_state = snapshot_gpu_state()
+            gpu_state = await probe_gpu_state()
             await publish_worker_telemetry(client, worker_id, gpu_state)
             if gpu_state.get("available"):
                 unavailable_streak = 0
@@ -911,7 +1006,7 @@ async def telemetry_loop(
 
 
 async def _ensure_gpu_ready(client: httpx.AsyncClient, job_id: str) -> bool:
-    gpu_state = snapshot_gpu_state()
+    gpu_state = await probe_gpu_state()
     try:
         require_gpu(gpu_state)
         return True
@@ -925,7 +1020,7 @@ async def _ensure_gpu_ready(client: httpx.AsyncClient, job_id: str) -> bool:
             GPU_RECHECK_DELAY_SECONDS,
         )
     await asyncio.sleep(GPU_RECHECK_DELAY_SECONDS)
-    gpu_state = snapshot_gpu_state()
+    gpu_state = await probe_gpu_state()
     try:
         require_gpu(gpu_state)
     except RuntimeError as exc:
