@@ -106,7 +106,7 @@ You can simulate a worker over the API alone: claim with `GET /api/jobs/next?wor
 - **Never:** commit secrets/credentials, edit production deployment settings outside `config/` unless requested, or re-enable CPU-only encoding paths as a silent fallback.
 
 
-## Operational Notes (September 2026)
+## Operational Notes
 
 - **Chromecast profile is now Constrained Baseline @ L3.1** (changed 2026-09-13 in
   runtime `data/config.db` → `quality.profiles.chromecast`): `bframes 0`,
@@ -204,7 +204,7 @@ You can simulate a worker over the API alone: claim with `GET /api/jobs/next?wor
   never restarts one. External recovery is the host watchdog
   `scripts/gpu_watchdog.ps1` (launched hidden via `scripts/gpu_watchdog.vbs`
   from a 5-minute scheduled task), which recreates the container whenever it is
-  missing, stopped, or unhealthy (see `docs/user/02_configuration.md`).
+  missing or stopped (an unhealthy but running one only after a 180 min grace, so an in-flight encode is not killed; see `docs/user/02_configuration.md`).
   Telemetry older than `WORKER_TELEMETRY_STALE_SECONDS` (90 s) is now reported
   stale so the dashboard shows `worker offline` instead of a stale "ready".
 - **Stale NVIDIA CDI spec after a driver update (2026-12-13 → found

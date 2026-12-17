@@ -12,7 +12,12 @@
 
     This script is that external recovery. Run it on a schedule (see
     docs/user/02_configuration.md) and it recreates gpu-ffmpeg whenever the
-    container is missing, stopped, or unhealthy. It is idempotent and cheap:
+    container is missing or stopped. A running but *unhealthy* container is
+    left alone: the worker itself exits between jobs after sustained GPU-probe
+    failures, and recreating it would kill an encode that may well survive a
+    flaky probe. Only if it stays unhealthy longer than -UnhealthyGraceMinutes
+    (default 180, beyond the 2 h GPU_FFMPEG_TIMEOUT) is it recreated as a last
+    resort. It is idempotent and cheap:
     one `docker inspect` per run, and it only acts — and only writes to the log
     — when something is actually wrong. If Docker itself is unreachable (e.g.
     Docker Desktop not started) it logs that once and again when Docker is back,
@@ -27,7 +32,10 @@
     (observed 2026-12-13, down 3 days). Only a Docker Desktop restart
     regenerates the spec, so on that signature the watchdog runs
     `docker desktop restart` — at most once per -DockerRestartCooldownMinutes,
-    because it restarts every container on the host, not just gpu-ffmpeg.
+    because it restarts every container on the host, not just gpu-ffmpeg. After
+    -MaxDockerRestarts (default 3) restarts that did not bring gpu-ffmpeg back
+    it stops trying and logs that once; the count resets when a run finds the
+    service healthy, or when data/gpu_watchdog.docker-restart is deleted.
 
     Note: this will also revive a container an operator stopped by hand. If you
     want gpu-ffmpeg to stay stopped, disable the scheduled task first.
@@ -38,6 +46,8 @@ param(
     [string]$ComposeFile,
     [string]$LogPath,
     [int]$DockerRestartCooldownMinutes = 60,
+    [int]$MaxDockerRestarts = 3,
+    [int]$UnhealthyGraceMinutes = 180,
     [switch]$NoDockerRestart
 )
 
@@ -112,7 +122,7 @@ function Get-ServiceProblem {
     $parts = $state.Split("|", 3)
     $stateError = if ($parts.Length -ge 3) { $parts[2] } else { "" }
     if ($parts[0] -ne "true") { return @{ Reason = "not running"; Error = $stateError; Fatal = $false } }
-    if ($parts[1] -eq "unhealthy") { return @{ Reason = "unhealthy"; Error = $stateError; Fatal = $false } }
+    if ($parts[1] -eq "unhealthy") { return @{ Reason = "unhealthy"; Error = $stateError; Fatal = $false; Unhealthy = $true } }
     if ($stateError) { return @{ Reason = "state error: $stateError"; Error = $stateError; Fatal = $false } }
     return $null
 }
@@ -126,23 +136,48 @@ function Invoke-Recreate {
     return @{ Code = $code; Output = $text }
 }
 
-function Test-DockerRestartAllowed {
-    if ($NoDockerRestart) { return $false }
-    if (-not (Test-Path -LiteralPath $StatePath)) { return $true }
+# Docker Desktop restart state: last attempt, consecutive attempts that did not
+# bring the service back, and whether the give-up was already logged.
+function Get-RestartState {
+    $state = @{ Last = $null; Attempts = 0; GaveUpLogged = $false }
+    if (-not (Test-Path -LiteralPath $StatePath)) { return $state }
     try {
-        $raw = (Get-Content -LiteralPath $StatePath -Raw).Trim()
-        $last = [DateTime]::Parse($raw, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
-    } catch {
-        return $true
+        $json = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
+        $state.Last = [DateTime]::Parse($json.last, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+        $state.Attempts = [int]$json.attempts
+        $state.GaveUpLogged = [bool]$json.gaveUpLogged
+    } catch { }
+    return $state
+}
+
+function Save-RestartState($State) {
+    $json = @{
+        last = if ($State.Last) { $State.Last.ToString("o") } else { $null }
+        attempts = $State.Attempts
+        gaveUpLogged = $State.GaveUpLogged
+    } | ConvertTo-Json -Compress
+    try { Set-Content -LiteralPath $StatePath -Value $json } catch { }
+}
+
+# Returns $null when a restart may run now, otherwise the reason it may not.
+function Get-DockerRestartBlock($State) {
+    if ($NoDockerRestart) { return "disabled with -NoDockerRestart" }
+    if ($State.Attempts -ge $MaxDockerRestarts) {
+        return "gave up after $($State.Attempts) restarts that did not help; delete $StatePath to retry"
     }
-    return ((Get-Date) - $last).TotalMinutes -ge $DockerRestartCooldownMinutes
+    if ($State.Last -and ((Get-Date) - $State.Last).TotalMinutes -lt $DockerRestartCooldownMinutes) {
+        return "within ${DockerRestartCooldownMinutes} min cooldown"
+    }
+    return $null
 }
 
 # Restart Docker Desktop and wait for the engine; returns $true when it is up.
-function Restart-DockerDesktop {
+function Restart-DockerDesktop($State) {
     # Record the attempt first so a restart that hangs or fails still counts
-    # toward the cooldown.
-    try { Set-Content -LiteralPath $StatePath -Value (Get-Date).ToString("o") } catch { }
+    # toward the cooldown and the attempt cap.
+    $State.Last = Get-Date
+    $State.Attempts += 1
+    Save-RestartState $State
     Write-WatchdogLog "stale NVIDIA CDI spec detected; running docker desktop restart"
     $output = & docker desktop restart 2>&1
     $code = $LASTEXITCODE
@@ -172,10 +207,51 @@ if (Test-Path -LiteralPath $DockerDownPath) {
     Remove-Item -LiteralPath $DockerDownPath -ErrorAction SilentlyContinue
     Write-WatchdogLog "docker reachable again"
 }
-if (-not $problem) { exit 0 }
+$UnhealthyPath = Join-Path $StateDir "gpu_watchdog.unhealthy"
+if (-not $problem -or -not $problem.Unhealthy) {
+    if (Test-Path -LiteralPath $UnhealthyPath) {
+        Remove-Item -LiteralPath $UnhealthyPath -ErrorAction SilentlyContinue
+        if (-not $problem) { Write-WatchdogLog "$Service healthy again" }
+    }
+}
+if (-not $problem) {
+    # Healthy: clear the Docker Desktop restart count so a later, unrelated
+    # stale spec gets a fresh set of attempts (the cooldown timestamp stays).
+    $restartState = Get-RestartState
+    if ($restartState.Attempts -gt 0 -or $restartState.GaveUpLogged) {
+        $restartState.Attempts = 0
+        $restartState.GaveUpLogged = $false
+        Save-RestartState $restartState
+    }
+    exit 0
+}
 
-Write-WatchdogLog "recovering $Service ($($problem.Reason))"
+if ($problem.Unhealthy) {
+    # Running but unhealthy: the worker exits by itself between jobs after
+    # sustained GPU-probe failures, and a recreate now would kill an encode
+    # that may survive a flaky probe. Recreate only after a long grace period.
+    $since = $null
+    if (Test-Path -LiteralPath $UnhealthyPath) {
+        try {
+            $since = [DateTime]::Parse((Get-Content -LiteralPath $UnhealthyPath -Raw).Trim(), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+        } catch { }
+    }
+    if (-not $since) {
+        try { Set-Content -LiteralPath $UnhealthyPath -Value (Get-Date).ToString("o") } catch { }
+        Write-WatchdogLog "$Service unhealthy but running; leaving it to the worker's own exit (recreate after ${UnhealthyGraceMinutes} min)"
+        exit 0
+    }
+    if (((Get-Date) - $since).TotalMinutes -lt $UnhealthyGraceMinutes) { exit 0 }
+    Remove-Item -LiteralPath $UnhealthyPath -ErrorAction SilentlyContinue
+}
+
 $staleCdi = $problem.Error -match $StaleCdiPattern
+if ($staleCdi) {
+    # Once the restart cap is reached and logged, stay silent until it resets.
+    $capState = Get-RestartState
+    if ($capState.Attempts -ge $MaxDockerRestarts -and $capState.GaveUpLogged) { exit 0 }
+}
+Write-WatchdogLog "recovering $Service ($($problem.Reason))"
 if (-not $staleCdi) {
     $result = Invoke-Recreate
     if ($result.Code -eq 0) { exit 0 }
@@ -183,11 +259,22 @@ if (-not $staleCdi) {
 }
 if (-not $staleCdi) { exit 0 }
 
-if (-not (Test-DockerRestartAllowed)) {
-    Write-WatchdogLog "stale NVIDIA CDI spec detected but Docker Desktop restart skipped (disabled or within ${DockerRestartCooldownMinutes} min cooldown)"
+$restartState = Get-RestartState
+$block = Get-DockerRestartBlock $restartState
+if ($block) {
+    if ($restartState.Attempts -ge $MaxDockerRestarts) {
+        # Giving up is logged once, not on every run.
+        if (-not $restartState.GaveUpLogged) {
+            Write-WatchdogLog "stale NVIDIA CDI spec detected; Docker Desktop restart skipped: $block"
+            $restartState.GaveUpLogged = $true
+            Save-RestartState $restartState
+        }
+    } else {
+        Write-WatchdogLog "stale NVIDIA CDI spec detected; Docker Desktop restart skipped: $block"
+    }
     exit 0
 }
-if (-not (Restart-DockerDesktop)) { exit 0 }
+if (-not (Restart-DockerDesktop $restartState)) { exit 0 }
 
 # The engine restarts gpu-ffmpeg itself (restart: unless-stopped); give it a
 # moment and only recreate if it did not come back, so a job it already picked
