@@ -55,7 +55,8 @@ services:
     # Recreate-with-fresh-mapping safety net: a host driver/Docker update can
     # leave a running container without /dev/nvidia* (see AGENTS.md "GPU device
     # loss"). The worker exits after sustained failed GPU probes and this policy
-    # brings it back; the healthcheck surfaces the state in `docker ps`.
+    # brings it back. The healthcheck shows "unhealthy" in `docker ps` only
+    # while an in-flight job delays that exit; otherwise the restart count does.
     # Caveat: the policy restarts on process exit only. If the NVIDIA runtime
     # hook crashes at container-create time the container stays down and the
     # healthcheck only reports it (2026-10-22) — recovery is external.

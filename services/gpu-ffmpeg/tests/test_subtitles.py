@@ -131,6 +131,34 @@ def test_extract_text_subtitles_skips_embedded_stream(monkeypatch, tmp_path):
     assert [p.name for p in extracted] == ["movie-chromecast.eng.sub0.srt"]
 
 
+def test_extract_text_subtitles_removes_old_sidecar_of_embedded_stream(monkeypatch, tmp_path):
+    output = tmp_path / "movie-chromecast.mp4"
+    # Written by a conversion before embedded tracks were skipped.
+    duplicate = tmp_path / "movie-chromecast.eng.sub1.srt"
+    duplicate.write_text("old duplicate")
+    commands: list[list[str]] = []
+    _patch_ffmpeg(monkeypatch, commands)
+
+    analysis = {
+        "streams": [
+            {"codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "eng"}},
+            {
+                "codec_type": "subtitle",
+                "codec_name": "subrip",
+                "tags": {"language": "eng", "title": "SDH"},
+            },
+        ]
+    }
+    extracted = asyncio.run(
+        worker._extract_text_subtitles(
+            tmp_path / "movie.mkv", output, analysis, skip_stream_indices={1}
+        )
+    )
+
+    assert not duplicate.exists()
+    assert [p.name for p in extracted] == ["movie-chromecast.eng.sub0.srt"]
+
+
 class FakeSubtitleStream:
     def __init__(self, input_index: int):
         self.input_index = input_index

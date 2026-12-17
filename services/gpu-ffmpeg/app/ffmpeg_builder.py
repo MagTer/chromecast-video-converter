@@ -570,7 +570,8 @@ class FFmpegBuilder:
                 # hwdownload can only map a frame to its native software format
                 # (nv12 for 8-bit CUDA surfaces, p010le for 10-bit); requesting
                 # yuv420p here fails with "Invalid output format ... for hwframe
-                # download". A later format=yuv420p handles the conversion.
+                # download". The format filter at the end of this chain (nv12
+                # for NVENC, yuv420p for a CPU encode) does the conversion.
                 filters.append("format=p010le" if is_high_bit_depth else "format=nv12")
             if is_interlaced:
                 cpu_deinterlace_filter = self._cpu_deinterlace_filter()

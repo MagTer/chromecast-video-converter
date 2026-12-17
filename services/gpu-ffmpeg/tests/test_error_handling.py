@@ -177,3 +177,33 @@ def test_telemetry_loop_self_heals_sustained_gpu_loss(monkeypatch):
     assert signalled_at == 2
     assert still_running
     assert calls["count"] > signalled_at
+
+
+def test_failed_pre_job_gpu_check_requests_shutdown(monkeypatch):
+    statuses: list[str] = []
+
+    def fake_snapshot():
+        return {"available": False, "message": "nvidia-smi not installed"}
+
+    async def fake_publish(*args, **kwargs):  # noqa: ARG001
+        return None
+
+    async def fake_status(client, job_id, status, *args, **kwargs):  # noqa: ARG001
+        statuses.append(status)
+
+    monkeypatch.setattr(worker, "snapshot_gpu_state", fake_snapshot)
+    monkeypatch.setattr(worker, "publish_worker_telemetry", fake_publish)
+    monkeypatch.setattr(worker, "update_job_status", fake_status)
+
+    async def run_check():
+        shutdown = asyncio.Event()
+        monkeypatch.setattr(worker, "SHUTDOWN_REQUESTED", shutdown)
+        ready = await worker._ensure_gpu_ready(None, "abcdef1234")
+        return ready, shutdown.is_set()
+
+    ready, shutdown_set = asyncio.run(run_check())
+    # The job fails, and the worker stops claiming more so the rest of the
+    # queue is not failed before the container restarts.
+    assert ready is False
+    assert statuses == ["failed"]
+    assert shutdown_set

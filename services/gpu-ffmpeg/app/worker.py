@@ -187,6 +187,19 @@ PROFILES: dict = {}
 OPERATIONAL_CONFIG: dict = {}
 REMOVE_ORIGINAL = False
 GPU_TELEMETRY_INTERVAL = int(os.environ.get("GPU_TELEMETRY_INTERVAL", "30"))
+# The orchestrator treats telemetry older than 90 s as a dead worker (dashboard
+# "worker offline", and the reaper fails its running job); see
+# WORKER_TELEMETRY_STALE_SECONDS in services/orchestrator/app/jobs.py.
+if GPU_TELEMETRY_INTERVAL > 45:
+    LOGGER.warning(
+        "GPU_TELEMETRY_INTERVAL=%ss leaves under two heartbeats per 90 s staleness window; "
+        "the orchestrator may report this worker offline and reap its running job",
+        GPU_TELEMETRY_INTERVAL,
+    )
+# Set by main(). A failed pre-job GPU check requests shutdown through it, so a
+# lost GPU ends the worker after one failed job instead of failing every queued
+# job until the telemetry streak reaches the restart threshold.
+SHUTDOWN_REQUESTED: asyncio.Event | None = None
 # A host driver/Docker update can invalidate the /dev/nvidia* mapping of an
 # already-running container; only a restart re-runs the NVIDIA runtime hooks
 # and restores it. After this many consecutive failed GPU probes the worker
@@ -896,6 +909,13 @@ async def _ensure_gpu_ready(client: httpx.AsyncClient, job_id: str) -> bool:
         LOGGER.error("%s", message)
         await publish_worker_telemetry(client, WORKER_ID, gpu_state)
         await update_job_status(client, job_id, "failed", 0, message)
+        if SHUTDOWN_REQUESTED is not None and not SHUTDOWN_REQUESTED.is_set():
+            LOGGER.error(
+                "GPU check failed before job %s; exiting so the container restarts with a "
+                "fresh GPU mapping instead of failing the rest of the queue",
+                job_id[:8],
+            )
+            SHUTDOWN_REQUESTED.set()
         return False
     return True
 
@@ -1035,14 +1055,20 @@ async def _extract_text_subtitles(
     for position, stream in enumerate(_subtitle_streams(analysis)):
         if not _is_text_subtitle(stream):
             continue
+        language = (stream.get("tags") or {}).get("language")
         if position in skip:
             LOGGER.info(
                 "Subtitle stream 0:s:%s of %s is embedded in the output; skipping sidecar",
                 position,
                 source,
             )
+            # A sidecar written for this track by an older conversion would
+            # duplicate the muxed track; it is redundant now, so remove it.
+            stale = _subtitle_sidecar_path(output_path, position, language)
+            if stale.exists():
+                stale.unlink(missing_ok=True)
+                LOGGER.info("Removed duplicate sidecar %s for embedded track", stale)
             continue
-        language = (stream.get("tags") or {}).get("language")
         if language and language.lower() not in EXPORT_SUBTITLE_LANGUAGES:
             continue
         sidecar = _subtitle_sidecar_path(output_path, position, language)
@@ -1458,6 +1484,7 @@ async def process_job(client: httpx.AsyncClient, job: dict) -> None:  # noqa: C9
 
 
 async def main() -> None:
+    global SHUTDOWN_REQUESTED
     LOGGER.info(
         "GPU worker starting; polling %s every %ss (log level %s)",
         ORCHESTRATOR_URL,
@@ -1467,6 +1494,7 @@ async def main() -> None:
     last_pause_reason: Optional[str] = None
     async with httpx.AsyncClient(base_url=ORCHESTRATOR_URL, timeout=30.0) as client:
         shutdown = asyncio.Event()
+        SHUTDOWN_REQUESTED = shutdown
         telemetry_task = asyncio.create_task(telemetry_loop(client, WORKER_ID, shutdown))
         try:
             while not shutdown.is_set():

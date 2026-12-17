@@ -192,7 +192,9 @@ You can simulate a worker over the API alone: claim with `GET /api/jobs/next?wor
   recovery: `docker compose up -d --force-recreate gpu-ffmpeg`. A `nvidia-smi`
   healthcheck marks the container unhealthy in `docker ps` only while an
   in-flight job delays that exit (the restart resets health to `starting`);
-  otherwise the rising restart count is the visible sign. The exit happens between
+  otherwise the rising restart count is the visible sign. A failed GPU check at
+  the start of a job also requests the exit, so the worker fails that one job
+  rather than every queued job during the 60–90 s window. The exit happens between
   jobs: an in-flight encode (which may survive a merely flaky probe) finishes
   first, and the telemetry loop keeps publishing until then so the dead-worker
   reaper does not fail the live job after 90 s. Side effect: on a host where
