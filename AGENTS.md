@@ -183,13 +183,16 @@ You can simulate a worker over the API alone: claim with `GET /api/jobs/next?wor
   invalidating the device mapping of a *running* container (inferred, not
   directly proven — the container predated the change). `docker restart` and
   `--force-recreate` both re-run the NVIDIA runtime hooks and restore the
-  mapping (verified `nvidia-smi -L` before/after a restart). The worker's
-  telemetry loop exits after `GPU_UNAVAILABLE_RESTART_THRESHOLD` (default 3,
-  an integer >= 1; invalid values fall back to 3 with an error log) consecutive
-  failed probes — 60–90 s after GPU loss at the 30 s telemetry interval — so
+  mapping (verified `nvidia-smi -L` before/after a restart). After
+  `GPU_UNAVAILABLE_RESTART_THRESHOLD` (default 3, an integer >= 1; invalid
+  values fall back to 3 with an error log) consecutive failed probes of the
+  telemetry loop, the loop requests shutdown and the *worker process* exits —
+  60–90 s after GPU loss at the 30 s telemetry interval when idle — so
   `restart: unless-stopped` re-runs the hooks with a fresh mapping. Manual
   recovery: `docker compose up -d --force-recreate gpu-ffmpeg`. A `nvidia-smi`
-  healthcheck surfaces the state in `docker ps`. The exit happens between
+  healthcheck marks the container unhealthy in `docker ps` only while an
+  in-flight job delays that exit (the restart resets health to `starting`);
+  otherwise the rising restart count is the visible sign. The exit happens between
   jobs: an in-flight encode (which may survive a merely flaky probe) finishes
   first, and the telemetry loop keeps publishing until then so the dead-worker
   reaper does not fail the live job after 90 s. Side effect: on a host where

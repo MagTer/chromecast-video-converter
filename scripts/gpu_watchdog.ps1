@@ -17,7 +17,9 @@
     failures, and recreating it would kill an encode that may well survive a
     flaky probe. Only if it stays unhealthy longer than -UnhealthyGraceMinutes
     (default 180, beyond the 2 h GPU_FFMPEG_TIMEOUT) is it recreated as a last
-    resort. It is idempotent and cheap:
+    resort. A run that cannot decide (health still "starting", or
+    `docker inspect` failing three times in a row) does nothing and leaves the
+    decision to the next run. It is idempotent and cheap:
     one `docker inspect` per run, and it only acts — and only writes to the log
     — when something is actually wrong. If Docker itself is unreachable (e.g.
     Docker Desktop not started) it logs that once and again when Docker is back,
@@ -100,6 +102,8 @@ $StatePath = Join-Path $StateDir "gpu_watchdog.docker-restart"
 $StaleCdiPattern = "failed to fulfil mount request.*/usr/lib/wsl/drivers/"
 
 # Returns $null when the service is fine, otherwise @{ Reason; Error; Fatal }.
+# Pending marks a state that is not conclusive yet (health still "starting", or
+# a docker inspect that kept failing): such a run changes nothing.
 function Get-ServiceProblem {
     # Resolve the container id from compose so a project/service rename cannot
     # desync the watchdog from the real container name. Capture output before
@@ -114,15 +118,22 @@ function Get-ServiceProblem {
     if (-not $container) {
         return @{ Reason = "container not found"; Error = ""; Fatal = $false }
     }
-    $state = & docker inspect -f "{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.Error}}" $container 2>$null
-    $inspectExit = $LASTEXITCODE
-    $state = ($state | Where-Object { $_ } | Select-Object -First 1)
-    if ($inspectExit -ne 0 -or -not $state) {
-        return @{ Reason = "docker inspect failed"; Error = ""; Fatal = $false }
+    # A single failed inspect (engine busy, container being replaced) must not
+    # trigger a recreate that would kill a running encode: retry, then leave
+    # the decision to the next run.
+    $state = $null
+    for ($try = 0; $try -lt 3 -and -not $state; $try++) {
+        if ($try -gt 0) { Start-Sleep -Seconds 5 }
+        $out = & docker inspect -f "{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.Error}}" $container 2>$null
+        if ($LASTEXITCODE -eq 0) { $state = ($out | Where-Object { $_ } | Select-Object -First 1) }
+    }
+    if (-not $state) {
+        return @{ Reason = "docker inspect failed"; Error = ""; Fatal = $false; Pending = $true }
     }
     $parts = $state.Split("|", 3)
     $stateError = if ($parts.Length -ge 3) { $parts[2] } else { "" }
     if ($parts[0] -ne "true") { return @{ Reason = "not running"; Error = $stateError; Fatal = $false } }
+    if ($parts[1] -eq "starting") { return @{ Reason = "health starting"; Error = $stateError; Fatal = $false; Pending = $true } }
     if ($parts[1] -eq "unhealthy") { return @{ Reason = "unhealthy"; Error = $stateError; Fatal = $false; Unhealthy = $true } }
     if ($stateError) { return @{ Reason = "state error: $stateError"; Error = $stateError; Fatal = $false } }
     return $null
@@ -212,6 +223,9 @@ if (Test-Path -LiteralPath $DockerDownPath) {
     Remove-Item -LiteralPath $DockerDownPath -ErrorAction SilentlyContinue
     Write-WatchdogLog "docker reachable again"
 }
+# Not conclusive yet: neither recover nor declare it healthy; the next run
+# decides.
+if ($problem -and $problem.Pending) { exit 0 }
 $UnhealthyPath = Join-Path $StateDir "gpu_watchdog.unhealthy"
 if (-not $problem -or -not $problem.Unhealthy) {
     if (Test-Path -LiteralPath $UnhealthyPath) {
@@ -286,7 +300,7 @@ if (-not (Restart-DockerDesktop $restartState)) { exit 0 }
 # up is not killed.
 Start-Sleep -Seconds 30
 $problem = Get-ServiceProblem
-if (-not $problem) {
+if (-not $problem -or $problem.Pending) {
     Write-WatchdogLog "$Service running after Docker Desktop restart"
     exit 0
 }
