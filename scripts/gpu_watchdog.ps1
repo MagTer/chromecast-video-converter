@@ -20,8 +20,8 @@
     resort. A run that cannot decide (health still "starting", or
     `docker inspect` failing three times in a row) does nothing and leaves the
     decision to the next run. It is idempotent and cheap:
-    one `docker compose ps` and normally one `docker inspect` per run (retried up
-    to three times on failure). It acts only when something is wrong, and logs
+    one `docker compose ps` and normally one `docker inspect` per run (up to
+    three attempts on failure). It acts only when something is wrong, and logs
     only actions and state changes (problem found, unhealthy, recovered, Docker
     unreachable or back, a restart becoming blocked), each once. If Docker itself is unreachable (e.g.
     Docker Desktop not started) it logs that once and again when Docker is back,
@@ -126,7 +126,6 @@ function Get-ServiceProblem {
     # close the pipeline early and report a bogus non-zero exit code.
     $psOutput = & docker compose -f $ComposeFile ps -a -q $Service 2>&1
     $psExit = $LASTEXITCODE
-    $container = ($psOutput | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] -and "$_" } | Select-Object -First 1)
     if ($psExit -ne 0) {
         # compose ps also fails on a broken compose file or a missing
         # -ComposeFile; only call Docker unreachable when the engine is.
@@ -134,9 +133,18 @@ function Get-ServiceProblem {
         if ($LASTEXITCODE -ne 0) {
             return @{ Reason = "docker compose ps failed (exit $psExit)"; Error = ""; Fatal = $true; Kind = "docker-down" }
         }
-        $stderr = ($psOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join " "
-        return @{ Reason = "docker compose ps failed (exit $psExit): $stderr"; Error = ""; Fatal = $true; Kind = "compose-error" }
+        # The engine answers now, but it may only just have come up (Docker
+        # Desktop starting): ask compose once more before blaming the file.
+        $psOutput = & docker compose -f $ComposeFile ps -a -q $Service 2>&1
+        $psExit = $LASTEXITCODE
+        if ($psExit -ne 0) {
+            # Drop the time="..." prefix compose puts on non-TTY log lines so
+            # the same error compares equal across runs and is logged once.
+            $stderr = ($psOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { ("$_" -replace '^time="[^"]*"\s*', '').Trim() } | Where-Object { $_ }) -join " "
+            return @{ Reason = "docker compose ps failed (exit $psExit): $stderr"; Error = ""; Fatal = $true; Kind = "compose-error" }
+        }
     }
+    $container = ($psOutput | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] -and "$_" } | Select-Object -First 1)
     if (-not $container) {
         return @{ Reason = "container not found"; Error = ""; Fatal = $false }
     }
@@ -268,10 +276,18 @@ if (Test-Path -LiteralPath $ComposeErrorPath) {
     Remove-Item -LiteralPath $ComposeErrorPath -ErrorAction SilentlyContinue
     Write-WatchdogLog "docker compose ps works again ($ComposeFile)"
 }
+$UnhealthyPath = Join-Path $StateDir "gpu_watchdog.unhealthy"
 # Not conclusive yet: neither recover nor declare it healthy; the next run
 # decides.
-if ($problem -and $problem.Pending) { exit 0 }
-$UnhealthyPath = Join-Path $StateDir "gpu_watchdog.unhealthy"
+if ($problem -and $problem.Pending) {
+    # Health "starting" means the container was (re)started, so an earlier
+    # unhealthy episode is over: its grace timer must not shorten the next one.
+    if ($problem.Reason -eq "health starting" -and (Test-Path -LiteralPath $UnhealthyPath)) {
+        Remove-Item -LiteralPath $UnhealthyPath -ErrorAction SilentlyContinue
+        Write-WatchdogLog "$Service restarted (health starting); unhealthy grace timer reset"
+    }
+    exit 0
+}
 if (-not $problem -or -not $problem.Unhealthy) {
     if (Test-Path -LiteralPath $UnhealthyPath) {
         Remove-Item -LiteralPath $UnhealthyPath -ErrorAction SilentlyContinue

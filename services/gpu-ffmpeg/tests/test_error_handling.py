@@ -4,6 +4,7 @@ import contextlib
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).parents[1]))
@@ -364,7 +365,7 @@ def test_hung_gpu_probe_does_not_block_the_event_loop(monkeypatch):
 
     monkeypatch.setattr(worker, "snapshot_gpu_state", hung_snapshot)
     monkeypatch.setattr(worker, "GPU_PROBE_TIMEOUT_SECONDS", 0.2)
-    monkeypatch.setattr(worker, "_GPU_PROBE_BUSY", threading.Event())
+    monkeypatch.setattr(worker, "_GPU_PROBE_INFLIGHT", None)
 
     async def run():
         ticks = 0
@@ -377,7 +378,9 @@ def test_hung_gpu_probe_does_not_block_the_event_loop(monkeypatch):
 
         ticking = asyncio.create_task(ticker())
         first = await worker.probe_gpu_state()
-        # The stuck probe thread is not piled onto: the next call reports at once.
+        await asyncio.sleep(0.05)
+        # The stuck probe thread is not piled onto: once it is older than the
+        # budget, the next call reports at once without starting another.
         second = await worker.probe_gpu_state()
         ticking.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -392,7 +395,7 @@ def test_hung_gpu_probe_does_not_block_the_event_loop(monkeypatch):
     assert first["available"] is False
     assert "hung" in first["message"]
     assert second["available"] is False
-    assert second["message"] == "previous GPU probe still hung"
+    assert second["message"].startswith("previous GPU probe still hung")
     assert ticks > 5
 
 
@@ -410,7 +413,7 @@ def test_hung_gpu_probes_count_toward_restart(monkeypatch):
     monkeypatch.setattr(worker, "publish_worker_telemetry", fake_publish)
     monkeypatch.setattr(worker, "GPU_PROBE_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(worker, "GPU_UNAVAILABLE_RESTART_THRESHOLD", 3)
-    monkeypatch.setattr(worker, "_GPU_PROBE_BUSY", threading.Event())
+    monkeypatch.setattr(worker, "_GPU_PROBE_INFLIGHT", None)
 
     async def run_loop():
         shutdown = asyncio.Event()
@@ -423,5 +426,58 @@ def test_hung_gpu_probes_count_toward_restart(monkeypatch):
 
     try:
         assert asyncio.run(run_loop()) is True
+    finally:
+        release.set()
+
+
+def test_overlapping_gpu_probes_share_one_result(monkeypatch):
+    # The telemetry loop and the pre-job check can probe at the same time; a
+    # healthy but slow probe must not be reported as hung to the second caller.
+    calls = {"count": 0}
+
+    def slow_snapshot():
+        calls["count"] += 1
+        time.sleep(0.3)
+        return {"available": True, "message": ""}
+
+    monkeypatch.setattr(worker, "snapshot_gpu_state", slow_snapshot)
+    monkeypatch.setattr(worker, "GPU_PROBE_TIMEOUT_SECONDS", 5.0)
+    monkeypatch.setattr(worker, "_GPU_PROBE_INFLIGHT", None)
+
+    async def run():
+        return await asyncio.gather(worker.probe_gpu_state(), worker.probe_gpu_state())
+
+    first, second = asyncio.run(run())
+
+    assert first["available"] is True
+    assert second["available"] is True
+    assert calls["count"] == 1
+
+
+def test_caller_timeout_does_not_cancel_shared_probe(monkeypatch):
+    # A caller that gives up must not cancel the probe another caller awaits.
+    release = threading.Event()
+
+    def gated_snapshot():
+        release.wait(timeout=10)
+        return {"available": True, "message": ""}
+
+    monkeypatch.setattr(worker, "snapshot_gpu_state", gated_snapshot)
+    monkeypatch.setattr(worker, "GPU_PROBE_TIMEOUT_SECONDS", 5.0)
+    monkeypatch.setattr(worker, "_GPU_PROBE_INFLIGHT", None)
+
+    async def run():
+        impatient = asyncio.create_task(worker.probe_gpu_state())
+        await asyncio.sleep(0.05)
+        patient = asyncio.create_task(worker.probe_gpu_state())
+        await asyncio.sleep(0.05)
+        impatient.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await impatient
+        release.set()
+        return await patient
+
+    try:
+        assert asyncio.run(run())["available"] is True
     finally:
         release.set()

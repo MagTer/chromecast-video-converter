@@ -1,5 +1,6 @@
 import asyncio
 import atexit
+import concurrent.futures
 import json
 import logging
 import os
@@ -477,9 +478,18 @@ def _unavailable_gpu_state(message: str) -> dict[str, Any]:
     }
 
 
-# Set while a GPU probe thread is still working; the thread clears it itself
-# before handing back its result (see probe_gpu_state).
-_GPU_PROBE_BUSY = threading.Event()
+# The probe currently running (its future and time.monotonic() start), shared
+# by every caller while it runs; see probe_gpu_state.
+_GPU_PROBE_INFLIGHT: tuple[concurrent.futures.Future, float] | None = None
+
+
+def _run_gpu_probe(result: concurrent.futures.Future) -> None:
+    # RUNNING state: a caller that stops waiting cannot cancel the shared result.
+    result.set_running_or_notify_cancel()
+    try:
+        result.set_result(snapshot_gpu_state())
+    except Exception as exc:  # noqa: BLE001
+        result.set_exception(exc)
 
 
 async def probe_gpu_state() -> dict[str, Any]:
@@ -488,39 +498,31 @@ async def probe_gpu_state() -> dict[str, Any]:
     The probe runs in a daemon thread: a nvidia-smi stuck in uninterruptible
     sleep can block it past its subprocess timeout, and a daemon thread neither
     stalls telemetry and the job loop nor keeps the process from exiting for
-    the GPU-loss restart. A probe that takes longer than
-    ``GPU_PROBE_TIMEOUT_SECONDS``, or whose predecessor is still stuck, reports
-    the GPU unavailable so it counts toward the restart threshold.
+    the GPU-loss restart. A caller arriving while a probe runs (the telemetry
+    loop and the pre-job check can overlap) waits for that probe's result. Only
+    a probe older than ``GPU_PROBE_TIMEOUT_SECONDS`` counts as hung: its callers,
+    and later ones while it is still stuck, get the GPU reported unavailable,
+    which counts toward the restart threshold.
     """
-    if _GPU_PROBE_BUSY.is_set():
-        return _unavailable_gpu_state("previous GPU probe still hung")
-
-    loop = asyncio.get_running_loop()
-    future: asyncio.Future[dict[str, Any]] = loop.create_future()
-
-    def _deliver(result: dict[str, Any] | None, error: BaseException | None) -> None:
-        if future.done():  # the caller stopped waiting
-            return
-        if error is not None:
-            future.set_exception(error)
-        else:
-            future.set_result(result or {})
-
-    def _run() -> None:
-        result: dict[str, Any] | None = None
-        error: BaseException | None = None
-        try:
-            result = snapshot_gpu_state()
-        except Exception as exc:  # noqa: BLE001
-            error = exc
-        _GPU_PROBE_BUSY.clear()
-        with suppress(RuntimeError):  # event loop already closed
-            loop.call_soon_threadsafe(_deliver, result, error)
-
-    _GPU_PROBE_BUSY.set()
-    threading.Thread(target=_run, name="gpu-probe", daemon=True).start()
+    global _GPU_PROBE_INFLIGHT
+    now = time.monotonic()
+    inflight = _GPU_PROBE_INFLIGHT
+    if inflight is not None and not inflight[0].done():
+        result, started = inflight
+        remaining = GPU_PROBE_TIMEOUT_SECONDS - (now - started)
+        if remaining <= 0:
+            return _unavailable_gpu_state(
+                f"previous GPU probe still hung after {now - started:.0f}s"
+            )
+    else:
+        result = concurrent.futures.Future()
+        _GPU_PROBE_INFLIGHT = (result, now)
+        threading.Thread(
+            target=_run_gpu_probe, args=(result,), name="gpu-probe", daemon=True
+        ).start()
+        remaining = GPU_PROBE_TIMEOUT_SECONDS
     try:
-        return await asyncio.wait_for(future, timeout=GPU_PROBE_TIMEOUT_SECONDS)
+        return await asyncio.wait_for(asyncio.wrap_future(result), timeout=remaining)
     except asyncio.TimeoutError:
         LOGGER.error(
             "GPU probe on %s did not finish within %ss; treating the GPU as unavailable",
