@@ -34,7 +34,8 @@
     `docker desktop restart` — at most once per -DockerRestartCooldownMinutes,
     because it restarts every container on the host, not just gpu-ffmpeg. After
     -MaxDockerRestarts (default 3) restarts that did not bring gpu-ffmpeg back
-    it stops trying and logs that once; the count resets when a run finds the
+    it stops trying. Each blocked state (disabled, cooldown, capped) is logged once
+    when it begins, not on every run. The count resets when a run finds the
     service healthy, or when data/gpu_watchdog.docker-restart is deleted.
 
     Note: this will also revive a container an operator stopped by hand. If you
@@ -139,13 +140,15 @@ function Invoke-Recreate {
 # Docker Desktop restart state: last attempt, consecutive attempts that did not
 # bring the service back, and whether the give-up was already logged.
 function Get-RestartState {
-    $state = @{ Last = $null; Attempts = 0; GaveUpLogged = $false }
+    $state = @{ Last = $null; Attempts = 0; BlockLogged = "" }
     if (-not (Test-Path -LiteralPath $StatePath)) { return $state }
     try {
         $json = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
-        $state.Last = [DateTime]::Parse($json.last, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+        if ($json.last) {
+            $state.Last = [DateTime]::Parse($json.last, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+        }
         $state.Attempts = [int]$json.attempts
-        $state.GaveUpLogged = [bool]$json.gaveUpLogged
+        if ($json.blockLogged) { $state.BlockLogged = [string]$json.blockLogged }
     } catch { }
     return $state
 }
@@ -154,19 +157,21 @@ function Save-RestartState($State) {
     $json = @{
         last = if ($State.Last) { $State.Last.ToString("o") } else { $null }
         attempts = $State.Attempts
-        gaveUpLogged = $State.GaveUpLogged
+        blockLogged = $State.BlockLogged
     } | ConvertTo-Json -Compress
     try { Set-Content -LiteralPath $StatePath -Value $json } catch { }
 }
 
-# Returns $null when a restart may run now, otherwise the reason it may not.
+# Returns $null when a restart may run now, otherwise @{ Kind; Message }.
 function Get-DockerRestartBlock($State) {
-    if ($NoDockerRestart) { return "disabled with -NoDockerRestart" }
+    if ($NoDockerRestart) {
+        return @{ Kind = "disabled"; Message = "disabled with -NoDockerRestart" }
+    }
     if ($State.Attempts -ge $MaxDockerRestarts) {
-        return "gave up after $($State.Attempts) restarts that did not help; delete $StatePath to retry"
+        return @{ Kind = "gaveup"; Message = "gave up after $($State.Attempts) restarts that did not help; delete $StatePath to retry" }
     }
     if ($State.Last -and ((Get-Date) - $State.Last).TotalMinutes -lt $DockerRestartCooldownMinutes) {
-        return "within ${DockerRestartCooldownMinutes} min cooldown"
+        return @{ Kind = "cooldown"; Message = "within ${DockerRestartCooldownMinutes} min cooldown; will retry after it" }
     }
     return $null
 }
@@ -218,9 +223,9 @@ if (-not $problem) {
     # Healthy: clear the Docker Desktop restart count so a later, unrelated
     # stale spec gets a fresh set of attempts (the cooldown timestamp stays).
     $restartState = Get-RestartState
-    if ($restartState.Attempts -gt 0 -or $restartState.GaveUpLogged) {
+    if ($restartState.Attempts -gt 0 -or $restartState.BlockLogged) {
         $restartState.Attempts = 0
-        $restartState.GaveUpLogged = $false
+        $restartState.BlockLogged = ""
         Save-RestartState $restartState
     }
     exit 0
@@ -245,35 +250,35 @@ if ($problem.Unhealthy) {
     Remove-Item -LiteralPath $UnhealthyPath -ErrorAction SilentlyContinue
 }
 
-$staleCdi = $problem.Error -match $StaleCdiPattern
-if ($staleCdi) {
-    # Once the restart cap is reached and logged, stay silent until it resets.
-    $capState = Get-RestartState
-    if ($capState.Attempts -ge $MaxDockerRestarts -and $capState.GaveUpLogged) { exit 0 }
-}
-Write-WatchdogLog "recovering $Service ($($problem.Reason))"
-if (-not $staleCdi) {
-    $result = Invoke-Recreate
-    if ($result.Code -eq 0) { exit 0 }
-    $staleCdi = $result.Output -match $StaleCdiPattern
-}
-if (-not $staleCdi) { exit 0 }
-
-$restartState = Get-RestartState
-$block = Get-DockerRestartBlock $restartState
-if ($block) {
-    if ($restartState.Attempts -ge $MaxDockerRestarts) {
-        # Giving up is logged once, not on every run.
-        if (-not $restartState.GaveUpLogged) {
-            Write-WatchdogLog "stale NVIDIA CDI spec detected; Docker Desktop restart skipped: $block"
-            $restartState.GaveUpLogged = $true
-            Save-RestartState $restartState
-        }
-    } else {
-        Write-WatchdogLog "stale NVIDIA CDI spec detected; Docker Desktop restart skipped: $block"
+# Stale CDI spec and the Docker Desktop restart is blocked (disabled, in
+# cooldown, or capped): there is nothing to do this run. Log each kind of block
+# once, when it starts, so a blocked state does not write lines every 5 minutes.
+function Exit-IfRestartBlocked {
+    $restartState = Get-RestartState
+    $block = Get-DockerRestartBlock $restartState
+    if (-not $block) { return $restartState }
+    if ($restartState.BlockLogged -ne $block.Kind) {
+        Write-WatchdogLog "$Service blocked by a stale NVIDIA CDI spec; Docker Desktop restart skipped: $($block.Message)"
+        $restartState.BlockLogged = $block.Kind
+        Save-RestartState $restartState
     }
     exit 0
 }
+
+$staleCdi = $problem.Error -match $StaleCdiPattern
+if (-not $staleCdi) {
+    Write-WatchdogLog "recovering $Service ($($problem.Reason))"
+    $result = Invoke-Recreate
+    if ($result.Code -eq 0) { exit 0 }
+    $staleCdi = $result.Output -match $StaleCdiPattern
+    if (-not $staleCdi) { exit 0 }
+    $restartState = Exit-IfRestartBlocked
+} else {
+    $restartState = Exit-IfRestartBlocked
+    Write-WatchdogLog "recovering $Service ($($problem.Reason))"
+}
+# A restart is about to run; the next block (cooldown) is new and gets logged.
+$restartState.BlockLogged = ""
 if (-not (Restart-DockerDesktop $restartState)) { exit 0 }
 
 # The engine restarts gpu-ffmpeg itself (restart: unless-stopped); give it a
