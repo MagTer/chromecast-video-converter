@@ -826,6 +826,12 @@ async def telemetry_loop(
     consecutive probes the worker can never recover on its own (the running
     container's device nodes are stale), so it signals shutdown; the container
     restart policy then re-runs the NVIDIA runtime hooks and re-injects them.
+
+    The loop keeps publishing after signalling: main() only checks shutdown
+    between jobs, so an in-flight encode (which can survive a flaky probe)
+    finishes first, and without a heartbeat the orchestrator's dead-worker
+    reaper would fail that live job after WORKER_TELEMETRY_STALE_SECONDS.
+    main() cancels this task once it exits.
     """
     sleep_for = interval if interval is not None else max(GPU_TELEMETRY_INTERVAL, 5)
     unavailable_streak = 0
@@ -837,15 +843,18 @@ async def telemetry_loop(
                 unavailable_streak = 0
             else:
                 unavailable_streak += 1
-                if unavailable_streak >= GPU_UNAVAILABLE_RESTART_THRESHOLD:
+                if (
+                    unavailable_streak >= GPU_UNAVAILABLE_RESTART_THRESHOLD
+                    and not shutdown.is_set()
+                ):
                     LOGGER.error(
-                        "GPU unavailable for %d consecutive checks (%s); exiting so the "
-                        "container restarts and the NVIDIA runtime re-injects the devices",
+                        "GPU unavailable for %d consecutive checks (%s); exiting after any "
+                        "in-flight job so the container restarts and the NVIDIA runtime "
+                        "re-injects the devices",
                         unavailable_streak,
                         gpu_state.get("message") or "unknown",
                     )
                     shutdown.set()
-                    return
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning("Telemetry loop error: %s", exc)
         await asyncio.sleep(sleep_for)

@@ -1,5 +1,6 @@
 # Add services/gpu-ffmpeg to path so we can import app
 import asyncio
+import contextlib
 import subprocess
 import sys
 from pathlib import Path
@@ -146,8 +147,20 @@ def test_telemetry_loop_self_heals_sustained_gpu_loss(monkeypatch):
 
     async def run_loop():
         shutdown = asyncio.Event()
-        await worker.telemetry_loop(None, "worker-1", shutdown, interval=0)
-        return shutdown.is_set()
+        task = asyncio.create_task(worker.telemetry_loop(None, "worker-1", shutdown, interval=0))
+        await asyncio.wait_for(shutdown.wait(), timeout=5)
+        signalled_at = calls["count"]
+        # Shutdown is only a signal: the loop must keep publishing so an
+        # in-flight job is not reaped as a dead worker before main() exits.
+        for _ in range(20):
+            await asyncio.sleep(0)
+        still_running = not task.done()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        return signalled_at, still_running
 
-    assert asyncio.run(run_loop()) is True
-    assert calls["count"] == 2
+    signalled_at, still_running = asyncio.run(run_loop())
+    assert signalled_at == 2
+    assert still_running
+    assert calls["count"] > signalled_at

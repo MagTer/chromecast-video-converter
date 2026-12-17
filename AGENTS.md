@@ -184,8 +184,10 @@ You can simulate a worker over the API alone: claim with `GET /api/jobs/next?wor
   ~90 s at the 30 s telemetry interval) consecutive failed probes so
   `restart: unless-stopped` re-runs the hooks with a fresh mapping. Manual
   recovery: `docker compose up -d --force-recreate gpu-ffmpeg`. A `nvidia-smi`
-  healthcheck surfaces the state in `docker ps`. A lost GPU kills any in-flight
-  encode anyway, so exiting mid-job loses nothing.
+  healthcheck surfaces the state in `docker ps`. The exit happens between
+  jobs: an in-flight encode (which may survive a merely flaky probe) finishes
+  first, and the telemetry loop keeps publishing until then so the dead-worker
+  reaper does not fail the live job after 90 s.
 - **The GPU self-heal can itself fail (2026-10-22)**: the exit above worked as
   designed — the worker logged 3 consecutive failed `nvidia-smi` probes and
   shut down — but the *restart* never completed. Docker's prestart hook
