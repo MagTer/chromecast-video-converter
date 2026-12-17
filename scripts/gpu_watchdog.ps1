@@ -25,8 +25,11 @@
     only actions and state changes (problem found, unhealthy, recovered, Docker
     unreachable or back, a restart becoming blocked), each once. If Docker itself is unreachable (e.g.
     Docker Desktop not started) it logs that once and again when Docker is back,
-    not on every run. It always exits 0 so the scheduled task never reports a
-    failure.
+    not on every run. A failing `docker compose ps` while the engine answers
+    (broken compose file, wrong -ComposeFile) is logged as such, once per
+    distinct error and again when it clears. A run that cannot take its
+    single-instance lock for any reason other than another run holding it logs
+    why. It always exits 0 so the scheduled task never reports a failure.
 
     Recreating the container does not help when Docker Desktop's generated CDI
     spec (/var/run/cdi/nvidia.yaml inside its VM) is stale: after a host NVIDIA
@@ -63,6 +66,9 @@ $ErrorActionPreference = "Continue"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $ComposeFile) { $ComposeFile = Join-Path $RepoRoot "docker-compose.yml" }
 if (-not $LogPath) { $LogPath = Join-Path $RepoRoot "data\gpu_watchdog.log" }
+# Resolve a relative -LogPath (even a bare file name) against the current
+# location, so the state directory derived from it is never empty.
+$LogPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LogPath)
 
 function Write-WatchdogLog([string]$Message) {
     $line = "{0} {1}" -f (Get-Date).ToString("o"), $Message
@@ -95,7 +101,14 @@ try {
         [System.IO.FileShare]::None
     )
 } catch {
-    # Another run is active; it owns recovery.
+    $base = $_.Exception.GetBaseException()
+    # ERROR_SHARING_VIOLATION (32): another run holds the lock and owns recovery.
+    if ($base -is [System.IO.IOException] -and ($base.HResult -band 0xFFFF) -eq 32) {
+        exit 0
+    }
+    # Anything else (unwritable state directory, bad path) would otherwise stop
+    # every run silently; say why, then skip this run.
+    Write-WatchdogLog "cannot take the single-instance lock in ${StateDir}: $($base.Message); skipping this run"
     exit 0
 }
 
@@ -111,11 +124,18 @@ function Get-ServiceProblem {
     # desync the watchdog from the real container name. Capture output before
     # filtering: piping a native command straight into Select-Object -First can
     # close the pipeline early and report a bogus non-zero exit code.
-    $psOutput = & docker compose -f $ComposeFile ps -a -q $Service 2>$null
+    $psOutput = & docker compose -f $ComposeFile ps -a -q $Service 2>&1
     $psExit = $LASTEXITCODE
-    $container = ($psOutput | Where-Object { $_ } | Select-Object -First 1)
+    $container = ($psOutput | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] -and "$_" } | Select-Object -First 1)
     if ($psExit -ne 0) {
-        return @{ Reason = "docker compose ps failed (exit $psExit)"; Error = ""; Fatal = $true }
+        # compose ps also fails on a broken compose file or a missing
+        # -ComposeFile; only call Docker unreachable when the engine is.
+        & docker info --format "{{.ServerVersion}}" 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            return @{ Reason = "docker compose ps failed (exit $psExit)"; Error = ""; Fatal = $true; Kind = "docker-down" }
+        }
+        $stderr = ($psOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join " "
+        return @{ Reason = "docker compose ps failed (exit $psExit): $stderr"; Error = ""; Fatal = $true; Kind = "compose-error" }
     }
     if (-not $container) {
         return @{ Reason = "container not found"; Error = ""; Fatal = $false }
@@ -213,8 +233,27 @@ function Restart-DockerDesktop($State) {
 $problem = Get-ServiceProblem
 # Docker unreachable (e.g. Docker Desktop not started): log the transition
 # once, not every 5-minute run, and log again when it comes back.
-$DockerDownPath = Join-Path (Split-Path -Parent $LogPath) "gpu_watchdog.docker-down"
+$DockerDownPath = Join-Path $StateDir "gpu_watchdog.docker-down"
+# A compose error (broken docker-compose.yml, wrong -ComposeFile) with a
+# reachable engine: log each distinct error once and again when it clears.
+$ComposeErrorPath = Join-Path $StateDir "gpu_watchdog.compose-error"
 if ($problem -and $problem.Fatal) {
+    if ($problem.Kind -eq "compose-error") {
+        if (Test-Path -LiteralPath $DockerDownPath) {
+            Remove-Item -LiteralPath $DockerDownPath -ErrorAction SilentlyContinue
+            Write-WatchdogLog "docker reachable again"
+        }
+        $lastError = $null
+        if (Test-Path -LiteralPath $ComposeErrorPath) {
+            $lastError = (Get-Content -LiteralPath $ComposeErrorPath -Raw)
+            if ($lastError) { $lastError = $lastError.Trim() }
+        }
+        if ($lastError -ne $problem.Reason) {
+            Write-WatchdogLog "$($problem.Reason); docker is reachable, so check $ComposeFile; cannot recover $Service until it parses, will log again when it does"
+            try { Set-Content -LiteralPath $ComposeErrorPath -Value $problem.Reason } catch { }
+        }
+        exit 0
+    }
     if (-not (Test-Path -LiteralPath $DockerDownPath)) {
         Write-WatchdogLog "$($problem.Reason); docker unreachable, will log again when it is back"
         try { Set-Content -LiteralPath $DockerDownPath -Value (Get-Date).ToString("o") } catch { }
@@ -224,6 +263,10 @@ if ($problem -and $problem.Fatal) {
 if (Test-Path -LiteralPath $DockerDownPath) {
     Remove-Item -LiteralPath $DockerDownPath -ErrorAction SilentlyContinue
     Write-WatchdogLog "docker reachable again"
+}
+if (Test-Path -LiteralPath $ComposeErrorPath) {
+    Remove-Item -LiteralPath $ComposeErrorPath -ErrorAction SilentlyContinue
+    Write-WatchdogLog "docker compose ps works again ($ComposeFile)"
 }
 # Not conclusive yet: neither recover nor declare it healthy; the next run
 # decides.

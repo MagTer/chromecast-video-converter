@@ -114,7 +114,7 @@ You can simulate a worker over the API alone: claim with `GET /api/jobs/next?wor
   services, the `nvidia-smi -L` healthcheck on `gpu-ffmpeg`, and binding the
   orchestrator to `127.0.0.1:9000`. Volume impact: the host watchdog writes
   its log and state files (`gpu_watchdog.log`, `.lock`, `.docker-down`,
-  `.docker-restart`, `.unhealthy`) into `./data`, which is also bind-mounted
+  `.compose-error`, `.docker-restart`, `.unhealthy`) into `./data`, which is also bind-mounted
   into the orchestrator; the orchestrator ignores them.
 
 - **Chromecast profile is now Constrained Baseline @ L3.1** (changed 2026-09-13 in
@@ -207,9 +207,14 @@ You can simulate a worker over the API alone: claim with `GET /api/jobs/next?wor
   in-flight job delays that exit (the restart resets health to `starting`);
   otherwise the rising restart count is the visible sign. A GPU check at the
   start of a job that fails twice, 5 s apart, fails that job and requests the
-  exit. After any (re)start the worker claims no job until a telemetry probe
-  has seen a working GPU, so a lost GPU costs at most the one job in flight
-  when it disappeared, even if the restart does not bring the GPU back. The exit happens between
+  exit. A lost GPU can still fail two job attempts before the exit: the job
+  in flight when it disappeared, and the next one claimed before the probe
+  streak reaches the threshold (its pre-job check fails twice). Both enter the
+  retry ladder like any failed job; since the worker reads newest first, the
+  next claim is often the first job's own retry, so one incident can move a
+  job two steps (to CPU decode). After any (re)start the worker claims no job
+  until a telemetry probe has seen a working GPU, so a restart onto a host
+  whose GPU is still gone fails no further jobs. The exit happens between
   jobs: an in-flight encode (which may survive a merely flaky probe) finishes
   first, and the telemetry loop keeps publishing until then so the dead-worker
   reaper does not fail the live job after 90 s. Side effect: on a host where
