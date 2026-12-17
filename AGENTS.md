@@ -108,6 +108,15 @@ You can simulate a worker over the API alone: claim with `GET /api/jobs/next?wor
 
 ## Operational Notes
 
+- **Compose runtime settings approved (2026-12-17)**: the maintainer
+  explicitly requested the `docker-compose.yml` deployment changes made for
+  the GPU self-heal work (PR #109): `restart: unless-stopped` on all four
+  services, the `nvidia-smi -L` healthcheck on `gpu-ffmpeg`, and binding the
+  orchestrator to `127.0.0.1:9000`. Volume impact: the host watchdog writes
+  its log and state files (`gpu_watchdog.log`, `.lock`, `.docker-down`,
+  `.docker-restart`, `.unhealthy`) into `./data`, which is also bind-mounted
+  into the orchestrator; the orchestrator ignores them.
+
 - **Chromecast profile is now Constrained Baseline @ L3.1** (changed 2026-09-13 in
   runtime `data/config.db` → `quality.profiles.chromecast`): `bframes 0`,
   `bufsize 10M`, `adaptive_b_frames false`, max 1280 px. Rationale: legacy
@@ -192,8 +201,8 @@ You can simulate a worker over the API alone: claim with `GET /api/jobs/next?wor
   recovery: `docker compose up -d --force-recreate gpu-ffmpeg`. A `nvidia-smi`
   healthcheck marks the container unhealthy in `docker ps` only while an
   in-flight job delays that exit (the restart resets health to `starting`);
-  otherwise the rising restart count is the visible sign. A failed GPU check at
-  the start of a job also requests the exit, so the worker fails that one job
+  otherwise the rising restart count is the visible sign. A GPU check at the
+  start of a job that fails twice, 5 s apart, also requests the exit, so the worker fails that one job
   rather than every queued job during the 60–90 s window. The exit happens between
   jobs: an in-flight encode (which may survive a merely flaky probe) finishes
   first, and the telemetry loop keeps publishing until then so the dead-worker

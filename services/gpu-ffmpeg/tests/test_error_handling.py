@@ -194,6 +194,7 @@ def test_failed_pre_job_gpu_check_requests_shutdown(monkeypatch):
     monkeypatch.setattr(worker, "snapshot_gpu_state", fake_snapshot)
     monkeypatch.setattr(worker, "publish_worker_telemetry", fake_publish)
     monkeypatch.setattr(worker, "update_job_status", fake_status)
+    monkeypatch.setattr(worker, "GPU_RECHECK_DELAY_SECONDS", 0)
 
     async def run_check():
         shutdown = asyncio.Event()
@@ -207,3 +208,43 @@ def test_failed_pre_job_gpu_check_requests_shutdown(monkeypatch):
     assert ready is False
     assert statuses == ["failed"]
     assert shutdown_set
+
+
+def test_flaky_pre_job_gpu_check_is_rechecked(monkeypatch):
+    probes = iter(
+        [
+            {"available": False, "message": "nvidia-smi timed out"},
+            {
+                "available": True,
+                "devices": ["GPU 0"],
+                "cuda_available": True,
+                "nvenc_available": True,
+            },
+        ]
+    )
+    statuses: list[str] = []
+
+    async def fake_status(client, job_id, status, *args, **kwargs):  # noqa: ARG001
+        statuses.append(status)
+
+    monkeypatch.setattr(worker, "snapshot_gpu_state", lambda: next(probes))
+
+    def fake_require(state):
+        if not state["available"]:
+            raise RuntimeError(state["message"])
+
+    monkeypatch.setattr(worker, "require_gpu", fake_require)
+    monkeypatch.setattr(worker, "update_job_status", fake_status)
+    monkeypatch.setattr(worker, "GPU_RECHECK_DELAY_SECONDS", 0)
+
+    async def run_check():
+        shutdown = asyncio.Event()
+        monkeypatch.setattr(worker, "SHUTDOWN_REQUESTED", shutdown)
+        ready = await worker._ensure_gpu_ready(None, "abcdef1234")
+        return ready, shutdown.is_set()
+
+    ready, shutdown_set = asyncio.run(run_check())
+    # One flaky probe neither fails the job nor stops the worker.
+    assert ready is True
+    assert statuses == []
+    assert not shutdown_set

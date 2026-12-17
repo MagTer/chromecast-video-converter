@@ -200,6 +200,8 @@ if GPU_TELEMETRY_INTERVAL > 45:
 # lost GPU ends the worker after one failed job instead of failing every queued
 # job until the telemetry streak reaches the restart threshold.
 SHUTDOWN_REQUESTED: asyncio.Event | None = None
+# Delay before re-probing a GPU that failed the pre-job check.
+GPU_RECHECK_DELAY_SECONDS = 5.0
 # A host driver/Docker update can invalidate the /dev/nvidia* mapping of an
 # already-running container; only a restart re-runs the NVIDIA runtime hooks
 # and restores it. After this many consecutive failed GPU probes the worker
@@ -888,9 +890,10 @@ async def telemetry_loop(
                     and not shutdown.is_set()
                 ):
                     LOGGER.error(
-                        "GPU unavailable for %d consecutive checks (%s); exiting after any "
-                        "in-flight job so the container restarts and the NVIDIA runtime "
+                        "GPU unavailable on %s for %d consecutive checks (%s); exiting after "
+                        "any in-flight job so the container restarts and the NVIDIA runtime "
                         "re-injects the devices",
+                        worker_id,
                         unavailable_streak,
                         gpu_state.get("message") or "unknown",
                     )
@@ -904,6 +907,20 @@ async def _ensure_gpu_ready(client: httpx.AsyncClient, job_id: str) -> bool:
     gpu_state = snapshot_gpu_state()
     try:
         require_gpu(gpu_state)
+        return True
+    except RuntimeError as exc:
+        # A single probe can be flaky (the reason the telemetry loop has a
+        # threshold); confirm the loss before failing the job and exiting.
+        LOGGER.warning(
+            "GPU check failed before job %s (%s); re-checking in %ss",
+            job_id[:8],
+            exc,
+            GPU_RECHECK_DELAY_SECONDS,
+        )
+    await asyncio.sleep(GPU_RECHECK_DELAY_SECONDS)
+    gpu_state = snapshot_gpu_state()
+    try:
+        require_gpu(gpu_state)
     except RuntimeError as exc:
         message = f"GPU unavailable: {exc}"
         LOGGER.error("%s", message)
@@ -911,9 +928,10 @@ async def _ensure_gpu_ready(client: httpx.AsyncClient, job_id: str) -> bool:
         await update_job_status(client, job_id, "failed", 0, message)
         if SHUTDOWN_REQUESTED is not None and not SHUTDOWN_REQUESTED.is_set():
             LOGGER.error(
-                "GPU check failed before job %s; exiting so the container restarts with a "
-                "fresh GPU mapping instead of failing the rest of the queue",
+                "GPU check failed twice before job %s on %s; exiting so the container restarts "
+                "with a fresh GPU mapping instead of failing the rest of the queue",
                 job_id[:8],
+                WORKER_ID,
             )
             SHUTDOWN_REQUESTED.set()
         return False
@@ -1522,7 +1540,8 @@ async def main() -> None:
                     await acknowledge_job(client, job["id"], delivery_id)
                 await asyncio.sleep(1)
             LOGGER.error(
-                "GPU worker shutting down so the container restarts with a fresh GPU mapping"
+                "GPU worker %s shutting down so the container restarts with a fresh GPU mapping",
+                WORKER_ID,
             )
         finally:
             telemetry_task.cancel()
