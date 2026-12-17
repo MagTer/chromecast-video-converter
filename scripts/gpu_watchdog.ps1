@@ -302,8 +302,14 @@ if (-not (Restart-DockerDesktop $restartState)) { exit 0 }
 # up is not killed.
 Start-Sleep -Seconds 30
 $problem = Get-ServiceProblem
-if (-not $problem -or $problem.Pending) {
+if (-not $problem) {
     Write-WatchdogLog "$Service running after Docker Desktop restart"
+    exit 0
+}
+if ($problem.Pending) {
+    # Not conclusive (inspect kept failing / health still starting): do not
+    # call it running and do not recreate; the next run decides.
+    Write-WatchdogLog "$Service state inconclusive after Docker Desktop restart ($($problem.Reason)); next run decides"
     exit 0
 }
 Write-WatchdogLog "$Service still down after Docker Desktop restart ($($problem.Reason))"
