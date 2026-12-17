@@ -109,8 +109,8 @@ You can simulate a worker over the API alone: claim with `GET /api/jobs/next?wor
 ## Operational Notes
 
 - **Compose runtime settings approved (2026-12-17)**: the maintainer
-  explicitly requested the `docker-compose.yml` deployment changes made for
-  the GPU self-heal work (PR #109): `restart: unless-stopped` on all four
+  requested the `docker-compose.yml` deployment changes made for the GPU
+  self-heal work in a PR comment (https://github.com/MagTer/chromecast-video-converter/pull/109#issuecomment-7809697590): `restart: unless-stopped` on all four
   services, the `nvidia-smi -L` healthcheck on `gpu-ffmpeg`, and binding the
   orchestrator to `127.0.0.1:9000`. Volume impact: the host watchdog writes
   its log and state files (`gpu_watchdog.log`, `.lock`, `.docker-down`,
