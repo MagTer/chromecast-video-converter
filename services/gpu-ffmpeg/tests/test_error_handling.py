@@ -481,3 +481,45 @@ def test_caller_timeout_does_not_cancel_shared_probe(monkeypatch):
         assert asyncio.run(run())["available"] is True
     finally:
         release.set()
+
+
+def test_cancelled_first_caller_leaves_shared_probe_intact(monkeypatch):
+    # Cancelling the only waiter before the probe thread gets to run (e.g. the
+    # telemetry task at shutdown) must neither cancel the shared result nor
+    # make the probe thread raise when it delivers.
+    thread_errors: list[BaseException] = []
+    deferred: list[threading.Thread] = []
+    real_thread = threading.Thread
+
+    class DeferredThread:
+        """Starts the probe thread only when the test says so."""
+
+        def __init__(self, *args, **kwargs):
+            self._thread = real_thread(*args, **kwargs)
+
+        def start(self):
+            deferred.append(self._thread)
+
+    monkeypatch.setattr(worker, "snapshot_gpu_state", lambda: {"available": True, "message": ""})
+    monkeypatch.setattr(worker, "GPU_PROBE_TIMEOUT_SECONDS", 5.0)
+    monkeypatch.setattr(worker, "_GPU_PROBE_INFLIGHT", None)
+    monkeypatch.setattr(worker.threading, "Thread", DeferredThread)
+    monkeypatch.setattr(threading, "excepthook", lambda args: thread_errors.append(args.exc_value))
+
+    async def run():
+        first = asyncio.create_task(worker.probe_gpu_state())
+        await asyncio.sleep(0)  # let it create the probe and start waiting
+        first.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await first
+        await asyncio.sleep(0)  # let the cancellation reach the shared result
+        shared = worker._GPU_PROBE_INFLIGHT[0]
+        for thread in deferred:
+            thread.start()
+            thread.join(timeout=5)
+        return shared
+
+    shared = asyncio.run(run())
+    assert not shared.cancelled()
+    assert shared.result(timeout=5)["available"] is True
+    assert thread_errors == []

@@ -25,7 +25,8 @@
     only actions and state changes (problem found, unhealthy, recovered, Docker
     unreachable or back, a restart becoming blocked), each once. If Docker itself is unreachable (e.g.
     Docker Desktop not started) it logs that once and again when Docker is back,
-    not on every run. A failing `docker compose ps` while the engine answers
+    not on every run. Every docker call has a timeout, so a wedged engine
+    cannot hang a run and leave the lock held. A failing `docker compose ps` while the engine answers
     (broken compose file, wrong -ComposeFile) is logged as such, once per
     distinct error and again when it clears. A run that cannot take its
     single-instance lock for any reason other than another run holding it logs
@@ -116,35 +117,89 @@ $StatePath = Join-Path $StateDir "gpu_watchdog.docker-restart"
 # Signature of a stale Docker Desktop CDI spec (see .DESCRIPTION).
 $StaleCdiPattern = "failed to fulfil mount request.*/usr/lib/wsl/drivers/"
 
+# Every docker call is bounded. A wedged engine can make the CLI block forever,
+# and a run stuck in a call would keep holding the lock, so every later run
+# would exit silently and nothing would recover gpu-ffmpeg. The longest run
+# (Docker Desktop restart path) stays under about 30 minutes.
+$DockerQueryTimeoutSec = 60
+$DockerRecreateTimeoutSec = 300
+$DockerRestartTimeoutSec = 600
+
+# Runs the docker CLI with a timeout. Returns @{ Code; TimedOut; Out; Err;
+# Summary }: Out and Err are non-empty lines, Code is -1 on a timeout or a
+# failed start, and Summary reads "failed (exit N)" or "timed out after N s".
+function Invoke-DockerCli([string[]]$DockerArgs, [int]$TimeoutSec) {
+    $cmd = Get-Command docker -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $cmd) {
+        return @{ Code = -1; TimedOut = $false; Out = @(); Err = @("docker CLI not found"); Summary = "failed (docker CLI not found)" }
+    }
+    # Windows command-line quoting for the arguments (paths, Go templates).
+    $quoted = ($DockerArgs | ForEach-Object {
+            if ($_ -eq "" -or $_ -match '[\s"]') { '"' + (($_ -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' } else { $_ }
+        }) -join " "
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    if ($cmd.Source -match '\.(cmd|bat)$') {
+        $psi.FileName = $env:ComSpec
+        $psi.Arguments = '/d /s /c ""' + $cmd.Source + '" ' + $quoted + '"'
+    } else {
+        $psi.FileName = $cmd.Source
+        $psi.Arguments = $quoted
+    }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    try {
+        $proc = [System.Diagnostics.Process]::Start($psi)
+    } catch {
+        return @{ Code = -1; TimedOut = $false; Out = @(); Err = @($_.Exception.Message); Summary = "failed ($($_.Exception.Message))" }
+    }
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
+        # `docker compose` runs as a child plugin process: end the whole tree.
+        & taskkill.exe /T /F /PID $proc.Id 2>$null | Out-Null
+        return @{ Code = -1; TimedOut = $true; Out = @(); Err = @(); Summary = "timed out after $TimeoutSec s" }
+    }
+    $proc.WaitForExit()  # also waits for the redirected streams to close
+    $code = $proc.ExitCode
+    $out = @($outTask.Result -split "`r?`n" | Where-Object { $_.Trim() })
+    $err = @($errTask.Result -split "`r?`n" | Where-Object { $_.Trim() })
+    return @{ Code = $code; TimedOut = $false; Out = $out; Err = $err; Summary = "failed (exit $code)" }
+}
+
 # Returns $null when the service is fine, otherwise @{ Reason; Error; Fatal }.
 # Pending marks a state that is not conclusive yet (health still "starting", or
 # a docker inspect that kept failing): such a run changes nothing.
 function Get-ServiceProblem {
     # Resolve the container id from compose so a project/service rename cannot
-    # desync the watchdog from the real container name. Capture output before
-    # filtering: piping a native command straight into Select-Object -First can
-    # close the pipeline early and report a bogus non-zero exit code.
-    $psOutput = & docker compose -f $ComposeFile ps -a -q $Service 2>&1
-    $psExit = $LASTEXITCODE
-    if ($psExit -ne 0) {
+    # desync the watchdog from the real container name.
+    $psArgs = @("compose", "-f", $ComposeFile, "ps", "-a", "-q", $Service)
+    $ps = Invoke-DockerCli $psArgs $DockerQueryTimeoutSec
+    if ($ps.Code -ne 0) {
         # compose ps also fails on a broken compose file or a missing
         # -ComposeFile; only call Docker unreachable when the engine is.
-        & docker info --format "{{.ServerVersion}}" 2>$null | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            return @{ Reason = "docker compose ps failed (exit $psExit)"; Error = ""; Fatal = $true; Kind = "docker-down" }
+        $info = Invoke-DockerCli @("info", "--format", "{{.ServerVersion}}") $DockerQueryTimeoutSec
+        if ($info.Code -ne 0) {
+            return @{ Reason = "docker compose ps $($ps.Summary)"; Error = ""; Fatal = $true; Kind = "docker-down" }
         }
         # The engine answers now, but it may only just have come up (Docker
         # Desktop starting): ask compose once more before blaming the file.
-        $psOutput = & docker compose -f $ComposeFile ps -a -q $Service 2>&1
-        $psExit = $LASTEXITCODE
-        if ($psExit -ne 0) {
+        $ps = Invoke-DockerCli $psArgs $DockerQueryTimeoutSec
+        if ($ps.TimedOut) {
+            # Not a file problem: the engine answers `info` but hangs on compose.
+            return @{ Reason = "docker compose ps $($ps.Summary) although docker info answered"; Error = ""; Fatal = $true; Kind = "docker-down" }
+        }
+        if ($ps.Code -ne 0) {
             # Drop the time="..." prefix compose puts on non-TTY log lines so
             # the same error compares equal across runs and is logged once.
-            $stderr = ($psOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { ("$_" -replace '^time="[^"]*"\s*', '').Trim() } | Where-Object { $_ }) -join " "
-            return @{ Reason = "docker compose ps failed (exit $psExit): $stderr"; Error = ""; Fatal = $true; Kind = "compose-error" }
+            $stderr = ($ps.Err | ForEach-Object { ($_ -replace '^time="[^"]*"\s*', '').Trim() } | Where-Object { $_ }) -join " "
+            return @{ Reason = "docker compose ps $($ps.Summary): $stderr"; Error = ""; Fatal = $true; Kind = "compose-error" }
         }
     }
-    $container = ($psOutput | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] -and "$_" } | Select-Object -First 1)
+    $container = ($ps.Out | Select-Object -First 1)
     if (-not $container) {
         return @{ Reason = "container not found"; Error = ""; Fatal = $false }
     }
@@ -154,8 +209,8 @@ function Get-ServiceProblem {
     $state = $null
     for ($try = 0; $try -lt 3 -and -not $state; $try++) {
         if ($try -gt 0) { Start-Sleep -Seconds 5 }
-        $out = & docker inspect -f "{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.Error}}" $container 2>$null
-        if ($LASTEXITCODE -eq 0) { $state = ($out | Where-Object { $_ } | Select-Object -First 1) }
+        $inspect = Invoke-DockerCli @("inspect", "-f", "{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.Error}}", $container) $DockerQueryTimeoutSec
+        if ($inspect.Code -eq 0) { $state = ($inspect.Out | Select-Object -First 1) }
     }
     if (-not $state) {
         return @{ Reason = "docker inspect failed"; Error = ""; Fatal = $false; Pending = $true }
@@ -171,9 +226,10 @@ function Get-ServiceProblem {
 
 function Invoke-Recreate {
     Write-WatchdogLog "running docker compose up -d --force-recreate $Service"
-    $output = & docker compose -f $ComposeFile up -d --force-recreate $Service 2>&1
-    $code = $LASTEXITCODE
-    $text = ($output | ForEach-Object { "$_" }) -join " "
+    $run = Invoke-DockerCli @("compose", "-f", $ComposeFile, "up", "-d", "--force-recreate", $Service) $DockerRecreateTimeoutSec
+    $code = $run.Code
+    $text = (@($run.Out) + @($run.Err)) -join " "
+    if ($run.TimedOut) { $text = "$($run.Summary) $text".Trim() }
     Write-WatchdogLog "recovery exit=${code} output: $text"
     return @{ Code = $code; Output = $text }
 }
@@ -225,14 +281,16 @@ function Restart-DockerDesktop($State) {
     $State.Attempts += 1
     Save-RestartState $State
     Write-WatchdogLog "stale NVIDIA CDI spec detected; running docker desktop restart"
-    $output = & docker desktop restart 2>&1
-    $code = $LASTEXITCODE
-    Write-WatchdogLog ("docker desktop restart exit=${code} output: " + (($output | ForEach-Object { "$_" }) -join " "))
+    $run = Invoke-DockerCli @("desktop", "restart") $DockerRestartTimeoutSec
+    $code = $run.Code
+    $text = (@($run.Out) + @($run.Err)) -join " "
+    if ($run.TimedOut) { $text = "$($run.Summary) $text".Trim() }
+    Write-WatchdogLog "docker desktop restart exit=${code} output: $text"
     if ($code -ne 0) { return $false }
-    for ($i = 0; $i -lt 60; $i++) {
+    $deadline = (Get-Date).AddMinutes(5)
+    while ((Get-Date) -lt $deadline) {
         Start-Sleep -Seconds 5
-        & docker info --format "{{.ServerVersion}}" 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0) { return $true }
+        if ((Invoke-DockerCli @("info", "--format", "{{.ServerVersion}}") 15).Code -eq 0) { return $true }
     }
     Write-WatchdogLog "docker engine not reachable 5 min after restart"
     return $false

@@ -484,8 +484,8 @@ _GPU_PROBE_INFLIGHT: tuple[concurrent.futures.Future, float] | None = None
 
 
 def _run_gpu_probe(result: concurrent.futures.Future) -> None:
-    # RUNNING state: a caller that stops waiting cannot cancel the shared result.
-    result.set_running_or_notify_cancel()
+    # The caller marked ``result`` RUNNING before starting this thread, so it
+    # cannot have been cancelled and the set_* calls below cannot fail.
     try:
         result.set_result(snapshot_gpu_state())
     except Exception as exc:  # noqa: BLE001
@@ -516,6 +516,10 @@ async def probe_gpu_state() -> dict[str, Any]:
             )
     else:
         result = concurrent.futures.Future()
+        # RUNNING before any caller can await it: a caller that stops waiting
+        # (timeout, or its task cancelled at shutdown) then cannot cancel the
+        # result the other callers share.
+        result.set_running_or_notify_cancel()
         _GPU_PROBE_INFLIGHT = (result, now)
         threading.Thread(
             target=_run_gpu_probe, args=(result,), name="gpu-probe", daemon=True
