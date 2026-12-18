@@ -19,18 +19,20 @@
     (default 180, beyond the 2 h GPU_FFMPEG_TIMEOUT) is it recreated as a last
     resort. A run that cannot decide (health still "starting", or
     `docker inspect` failing three times in a row) does nothing and leaves the
-    decision to the next run. It is idempotent and cheap:
-    one `docker compose ps` and normally one `docker inspect` per run (up to
-    three attempts on failure). It acts only when something is wrong, and logs
-    only actions and state changes (problem found, unhealthy, recovered, Docker
-    unreachable or back, a restart becoming blocked), each once. If Docker itself is unreachable (e.g.
-    Docker Desktop not started) it logs that once and again when Docker is back,
-    not on every run. Every docker call has a timeout, so a wedged engine
-    cannot hang a run and leave the lock held. A failing `docker compose ps` while the engine answers
+    decision to the next run. It is idempotent, and cheap while gpu-ffmpeg is
+    fine: one `docker compose ps` and normally one `docker inspect` per run (up
+    to three attempts on failure). It acts only when something is wrong. State
+    changes (Docker unreachable or back, a compose error and its end, unhealthy,
+    a Docker Desktop restart becoming blocked) are logged once; each recovery
+    attempt is logged when it runs, so a container that cannot be recreated
+    logs its failed attempt on every run. Every docker call has a timeout, and
+    so does reading its output, so a wedged engine cannot hang a run and leave
+    the lock held. A failing `docker compose ps` while the engine answers
     (broken compose file, wrong -ComposeFile) is logged as such, once per
     distinct error and again when it clears. A run that cannot take its
     single-instance lock for any reason other than another run holding it logs
-    why. It always exits 0 so the scheduled task never reports a failure.
+    why, as long as the log file itself can be written. It always exits 0 so
+    the scheduled task never reports a failure.
 
     Recreating the container does not help when Docker Desktop's generated CDI
     spec (/var/run/cdi/nvidia.yaml inside its VM) is stale: after a host NVIDIA
@@ -38,13 +40,19 @@
     /usr/lib/wsl/drivers, so every create fails with "failed to fulfil mount
     request: open /usr/lib/wsl/drivers/...: no such file or directory"
     (observed 2026-12-13, down 3 days). Only a Docker Desktop restart
-    regenerates the spec, so on that signature the watchdog runs
+    regenerates the spec. Docker keeps that error on the container until it is
+    recreated, so on that signature the watchdog first tries a quiet recreate,
+    and only if the create still fails on the stale spec runs
     `docker desktop restart` — at most once per -DockerRestartCooldownMinutes,
     because it restarts every container on the host, not just gpu-ffmpeg. After
     -MaxDockerRestarts (default 3) restarts that did not bring gpu-ffmpeg back
-    it stops trying. Each blocked state (disabled, cooldown, capped) is logged once
+    it stops restarting Docker Desktop, but every run still tries the quiet
+    recreate. Each blocked state (disabled, cooldown, capped) is logged once
     when it begins, not on every run. The count resets when a run finds the
     service healthy, or when data/gpu_watchdog.docker-restart is deleted.
+
+    Flags reach the script through the launcher: the scheduled task can run
+    `wscript //B gpu_watchdog.vbs -NoDockerRestart`, for example.
 
     Note: this will also revive a container an operator stopped by hand. If you
     want gpu-ffmpeg to stay stopped, disable the scheduled task first.
@@ -120,7 +128,7 @@ $StaleCdiPattern = "failed to fulfil mount request.*/usr/lib/wsl/drivers/"
 # Every docker call is bounded. A wedged engine can make the CLI block forever,
 # and a run stuck in a call would keep holding the lock, so every later run
 # would exit silently and nothing would recover gpu-ffmpeg. The longest run
-# (Docker Desktop restart path) stays under about 30 minutes.
+# (Docker Desktop restart path, every call at its timeout) is about 40 minutes.
 $DockerQueryTimeoutSec = 60
 $DockerRecreateTimeoutSec = 300
 $DockerRestartTimeoutSec = 600
@@ -129,6 +137,9 @@ $DockerRestartTimeoutSec = 600
 # Summary }: Out and Err are non-empty lines, Code is -1 on a timeout or a
 # failed start, and Summary reads "failed (exit N)" or "timed out after N s".
 function Invoke-DockerCli([string[]]$DockerArgs, [int]$TimeoutSec) {
+    # Docker Desktop may run as a child of `docker desktop restart`: on a
+    # timeout kill only that CLI, never the engine it may have started.
+    $killTree = $DockerArgs[0] -ne "desktop"
     $cmd = Get-Command docker -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $cmd) {
         return @{ Code = -1; TimedOut = $false; Out = @(); Err = @("docker CLI not found"); Summary = "failed (docker CLI not found)" }
@@ -160,10 +171,15 @@ function Invoke-DockerCli([string[]]$DockerArgs, [int]$TimeoutSec) {
     $errTask = $proc.StandardError.ReadToEndAsync()
     if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
         # `docker compose` runs as a child plugin process: end the whole tree.
-        & taskkill.exe /T /F /PID $proc.Id 2>$null | Out-Null
+        if ($killTree) { & taskkill.exe /T /F /PID $proc.Id 2>$null | Out-Null } else { try { $proc.Kill() } catch { } }
         return @{ Code = -1; TimedOut = $true; Out = @(); Err = @(); Summary = "timed out after $TimeoutSec s" }
     }
-    $proc.WaitForExit()  # also waits for the redirected streams to close
+    # The CLI has exited, but a descendant that inherited its output pipes can
+    # keep them open: bound the drain too, and treat a stuck one as a timeout
+    # (half-read output must not be mistaken for an answer).
+    if (-not [System.Threading.Tasks.Task]::WaitAll(@($outTask, $errTask), 15000)) {
+        return @{ Code = -1; TimedOut = $true; Out = @(); Err = @(); Summary = "output still open 15 s after exit" }
+    }
     $code = $proc.ExitCode
     $out = @($outTask.Result -split "`r?`n" | Where-Object { $_.Trim() })
     $err = @($errTask.Result -split "`r?`n" | Where-Object { $_.Trim() })
@@ -196,7 +212,9 @@ function Get-ServiceProblem {
             # Drop the time="..." prefix compose puts on non-TTY log lines so
             # the same error compares equal across runs and is logged once.
             $stderr = ($ps.Err | ForEach-Object { ($_ -replace '^time="[^"]*"\s*', '').Trim() } | Where-Object { $_ }) -join " "
-            return @{ Reason = "docker compose ps $($ps.Summary): $stderr"; Error = ""; Fatal = $true; Kind = "compose-error" }
+            $reason = "docker compose ps $($ps.Summary)"
+            if ($stderr) { $reason += ": $stderr" }
+            return @{ Reason = $reason.Trim(); Error = ""; Fatal = $true; Kind = "compose-error" }
         }
     }
     $container = ($ps.Out | Select-Object -First 1)
@@ -209,18 +227,21 @@ function Get-ServiceProblem {
     $state = $null
     for ($try = 0; $try -lt 3 -and -not $state; $try++) {
         if ($try -gt 0) { Start-Sleep -Seconds 5 }
-        $inspect = Invoke-DockerCli @("inspect", "-f", "{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.Error}}", $container) $DockerQueryTimeoutSec
+        $inspect = Invoke-DockerCli @("inspect", "-f", "{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.StartedAt}}|{{.State.Error}}", $container) $DockerQueryTimeoutSec
         if ($inspect.Code -eq 0) { $state = ($inspect.Out | Select-Object -First 1) }
     }
     if (-not $state) {
         return @{ Reason = "docker inspect failed"; Error = ""; Fatal = $false; Pending = $true }
     }
-    $parts = $state.Split("|", 3)
-    $stateError = if ($parts.Length -ge 3) { $parts[2] } else { "" }
+    # State.Error goes last: it is free text and may contain "|".
+    $parts = $state.Split("|", 4)
+    $startedAt = if ($parts.Length -ge 3) { $parts[2] } else { "" }
+    $stateError = if ($parts.Length -ge 4) { $parts[3] } else { "" }
     if ($parts[0] -ne "true") { return @{ Reason = "not running"; Error = $stateError; Fatal = $false } }
     if ($parts[1] -eq "starting") { return @{ Reason = "health starting"; Error = $stateError; Fatal = $false; Pending = $true } }
-    if ($parts[1] -eq "unhealthy") { return @{ Reason = "unhealthy"; Error = $stateError; Fatal = $false; Unhealthy = $true } }
-    if ($stateError) { return @{ Reason = "state error: $stateError"; Error = $stateError; Fatal = $false } }
+    if ($parts[1] -eq "unhealthy") { return @{ Reason = "unhealthy"; Error = $stateError; Fatal = $false; Unhealthy = $true; StartedAt = $startedAt } }
+    # Running and not unhealthy is fine, even with a leftover State.Error: a
+    # recreate here would kill an encode without any grace period.
     return $null
 }
 
@@ -313,17 +334,17 @@ if ($problem -and $problem.Fatal) {
         }
         $lastError = $null
         if (Test-Path -LiteralPath $ComposeErrorPath) {
-            $lastError = (Get-Content -LiteralPath $ComposeErrorPath -Raw)
+            $lastError = (Get-Content -LiteralPath $ComposeErrorPath -Raw -Encoding UTF8)
             if ($lastError) { $lastError = $lastError.Trim() }
         }
         if ($lastError -ne $problem.Reason) {
             Write-WatchdogLog "$($problem.Reason); docker is reachable, so check $ComposeFile; cannot recover $Service until it parses, will log again when it does"
-            try { Set-Content -LiteralPath $ComposeErrorPath -Value $problem.Reason } catch { }
+            try { Set-Content -LiteralPath $ComposeErrorPath -Value $problem.Reason -Encoding UTF8 } catch { }
         }
         exit 0
     }
     if (-not (Test-Path -LiteralPath $DockerDownPath)) {
-        Write-WatchdogLog "$($problem.Reason); docker unreachable, will log again when it is back"
+        Write-WatchdogLog "$($problem.Reason); docker not responding, will log again when it is back"
         try { Set-Content -LiteralPath $DockerDownPath -Value (Get-Date).ToString("o") } catch { }
     }
     exit 0
@@ -370,14 +391,23 @@ if ($problem.Unhealthy) {
     # Running but unhealthy: the worker exits by itself between jobs after
     # sustained GPU-probe failures, and a recreate now would kill an encode
     # that may survive a flaky probe. Recreate only after a long grace period.
+    # The marker holds when this episode was first seen and the container's
+    # StartedAt then. A restart in between (which a run may never see as
+    # health "starting") changes StartedAt and so starts a new grace period.
     $since = $null
     if (Test-Path -LiteralPath $UnhealthyPath) {
         try {
-            $since = [DateTime]::Parse((Get-Content -LiteralPath $UnhealthyPath -Raw).Trim(), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+            $lines = @(Get-Content -LiteralPath $UnhealthyPath -Encoding UTF8)
+            $markedStart = if ($lines.Length -ge 2) { $lines[1].Trim() } else { "" }
+            if ($markedStart -eq $problem.StartedAt) {
+                $since = [DateTime]::Parse($lines[0].Trim(), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+            } else {
+                Write-WatchdogLog "$Service restarted since it was last seen unhealthy; unhealthy grace timer reset"
+            }
         } catch { }
     }
     if (-not $since) {
-        try { Set-Content -LiteralPath $UnhealthyPath -Value (Get-Date).ToString("o") } catch { }
+        try { Set-Content -LiteralPath $UnhealthyPath -Value @((Get-Date).ToString("o"), $problem.StartedAt) -Encoding UTF8 } catch { }
         Write-WatchdogLog "$Service unhealthy but running; leaving it to the worker's own exit (recreate after ${UnhealthyGraceMinutes} min)"
         exit 0
     }
@@ -440,9 +470,10 @@ if (-not $problem) {
     Write-WatchdogLog "$Service running after Docker Desktop restart"
     exit 0
 }
-if ($problem.Pending) {
-    # Not conclusive (inspect kept failing / health still starting): do not
-    # call it running and do not recreate; the next run decides.
+if ($problem.Pending -or $problem.Fatal) {
+    # Not conclusive (inspect kept failing, health still starting, or compose
+    # not answering while the engine settles): do not call it running and do
+    # not recreate against an engine that may not be ready; the next run decides.
     Write-WatchdogLog "$Service state inconclusive after Docker Desktop restart ($($problem.Reason)); next run decides"
     exit 0
 }

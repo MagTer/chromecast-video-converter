@@ -197,14 +197,16 @@ You can simulate a worker over the API alone: claim with `GET /api/jobs/next?wor
   values fall back to 3 with an error log) consecutive failed probes of the
   telemetry loop (a probe fails unless `nvidia-smi` itself lists a GPU within
   10 s; leftover `/dev/nvidia*` nodes or an ffmpeg build listing NVENC do not
-  count, and a probe stuck past 25 s fails without blocking the event loop),
-  the loop requests shutdown and the *worker process* exits —
-  60–90 s after GPU loss at the 30 s telemetry interval when idle (up to
-  30 s more if probes hang) — so
+  count, a probe still running after 25 s fails without blocking the event
+  loop, and the ffmpeg capability listings are cached after the first clean
+  run), the loop requests shutdown and the *worker process* exits —
+  60–90 s after GPU loss at the 30 s telemetry interval when idle (hanging
+  probes add up to 25 s each, 75 s at the default threshold) — so
   `restart: unless-stopped` re-runs the hooks with a fresh mapping. Manual
   recovery: `docker compose up -d --force-recreate gpu-ffmpeg`. A `nvidia-smi`
-  healthcheck marks the container unhealthy in `docker ps` only while an
-  in-flight job delays that exit (the restart resets health to `starting`);
+  healthcheck marks the container unhealthy in `docker ps` mainly while an
+  in-flight job delays that exit (or briefly when probes hang; the restart
+  resets health to `starting`);
   otherwise the rising restart count is the visible sign. A GPU check at the
   start of a job that fails twice, 5 s apart, fails that job and requests the
   exit. A lost GPU can still fail two job attempts before the exit: the job
@@ -250,6 +252,8 @@ You can simulate a worker over the API alone: claim with `GET /api/jobs/next?wor
   old folder was left with only `nvcubins.bin`. Recreating the container is
   useless here (the watchdog tried ~870 times); `docker desktop restart`
   regenerated the spec and the worker came straight back. The watchdog now
-  matches that error and restarts Docker Desktop itself, rate-limited to once
-  per hour because it restarts every container on the host. To inspect the
+  matches that error, first tries a recreate (Docker keeps the old error on
+  the container), and only if the create still fails restarts Docker Desktop
+  itself: at most once per hour and 3 times in a row by default, or never
+  with `-NoDockerRestart`, because it restarts every container on the host. To inspect the
   VM: `docker run --rm --privileged --pid=host alpine:3 nsenter -t 1 -m -- sh`.

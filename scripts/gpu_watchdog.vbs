@@ -9,4 +9,10 @@ Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
 ps1 = fso.BuildPath(scriptDir, "gpu_watchdog.ps1")
-shell.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File """ & ps1 & """", 0, False
+' Arguments given to this launcher (e.g. -NoDockerRestart) are passed on to
+' the script, each quoted; a double quote inside an argument is dropped.
+args = ""
+For Each arg In WScript.Arguments
+    args = args & " """ & Replace(arg, """", "") & """"
+Next
+shell.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File """ & ps1 & """" & args, 0, False
