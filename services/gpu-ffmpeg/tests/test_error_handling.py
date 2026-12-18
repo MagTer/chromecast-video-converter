@@ -523,3 +523,45 @@ def test_cancelled_first_caller_leaves_shared_probe_intact(monkeypatch):
     assert not shared.cancelled()
     assert shared.result(timeout=5)["available"] is True
     assert thread_errors == []
+
+
+def test_oserror_from_nvidia_smi_counts_as_unavailable(monkeypatch):
+    # PermissionError/EIO from a stale runtime-injected binary is a failed
+    # probe, not an exception that skips the telemetry loop's streak.
+    def boom(*args, **kwargs):
+        raise PermissionError(13, "Permission denied", args[0][0])
+
+    monkeypatch.setattr(worker.subprocess, "run", boom)
+    monkeypatch.setattr(worker, "_GPU_PROBE_INFLIGHT", None)
+    state = asyncio.run(worker.probe_gpu_state())
+    assert state["available"] is False
+    assert "nvidia-smi probe failed" in state["message"]
+    assert "ffmpeg hwaccel probe failed" in state["message"]
+
+
+def test_unexpected_probe_error_counts_toward_restart_threshold(monkeypatch):
+    def broken_snapshot():
+        raise RuntimeError("unexpected")
+
+    published: list[dict] = []
+
+    async def fake_publish(client, worker_id, state):
+        published.append(state)
+
+    monkeypatch.setattr(worker, "snapshot_gpu_state", broken_snapshot)
+    monkeypatch.setattr(worker, "publish_worker_telemetry", fake_publish)
+    monkeypatch.setattr(worker, "GPU_UNAVAILABLE_RESTART_THRESHOLD", 2)
+    monkeypatch.setattr(worker, "_GPU_PROBE_INFLIGHT", None)
+
+    async def run():
+        shutdown = asyncio.Event()
+        task = asyncio.create_task(worker.telemetry_loop(None, "w", shutdown, interval=0.01))
+        await asyncio.wait_for(shutdown.wait(), timeout=5)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        return shutdown.is_set()
+
+    assert asyncio.run(run()) is True
+    assert published and all(s["available"] is False for s in published)
+    assert "GPU probe error" in published[0]["message"]

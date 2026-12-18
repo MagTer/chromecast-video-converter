@@ -375,7 +375,8 @@ def _probe_gpu_devices() -> tuple[list[str], list[str], bool]:
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or exc.stdout or "").strip() or f"exit {exc.returncode}"
         errors.append(f"nvidia-smi probe failed: {detail}")
-    except subprocess.SubprocessError as exc:
+    except (subprocess.SubprocessError, OSError) as exc:
+        # OSError: e.g. PermissionError or EIO on a stale runtime-injected binary.
         errors.append(f"nvidia-smi probe failed: {exc}")
 
     confirmed = bool(devices)
@@ -405,7 +406,7 @@ def _probe_ffmpeg_support() -> tuple[dict[str, Any], list[str]]:
             timeout=GPU_PROBE_COMMAND_TIMEOUT_SECONDS,
         )
         support["cuda"] = any("cuda" == line.strip().lower() for line in result.stdout.splitlines())
-    except subprocess.SubprocessError as exc:
+    except (subprocess.SubprocessError, OSError) as exc:
         errors.append(f"ffmpeg hwaccel probe failed: {exc}")
 
     try:
@@ -417,7 +418,7 @@ def _probe_ffmpeg_support() -> tuple[dict[str, Any], list[str]]:
             timeout=GPU_PROBE_COMMAND_TIMEOUT_SECONDS,
         )
         support["nvenc"] = "h264_nvenc" in result.stdout
-    except subprocess.SubprocessError as exc:
+    except (subprocess.SubprocessError, OSError) as exc:
         errors.append(f"ffmpeg encoder probe failed: {exc}")
 
     try:
@@ -438,7 +439,7 @@ def _probe_ffmpeg_support() -> tuple[dict[str, Any], list[str]]:
         support["scale_cuda"] = "scale_cuda" in filters
         support["scale_npp"] = "scale_npp" in filters
         support["hwupload_cuda"] = "hwupload_cuda" in filters
-    except subprocess.SubprocessError as exc:
+    except (subprocess.SubprocessError, OSError) as exc:
         errors.append(f"ffmpeg filter probe failed: {exc}")
 
     return support, errors
@@ -485,11 +486,15 @@ _GPU_PROBE_INFLIGHT: tuple[concurrent.futures.Future, float] | None = None
 
 def _run_gpu_probe(result: concurrent.futures.Future) -> None:
     # The caller marked ``result`` RUNNING before starting this thread, so it
-    # cannot have been cancelled and the set_* calls below cannot fail.
+    # cannot have been cancelled and set_result cannot fail. An unexpected
+    # error is a failed probe, not an exception: raised, it would skip the
+    # telemetry loop's unavailable streak and the self-heal would never fire.
     try:
-        result.set_result(snapshot_gpu_state())
+        state = snapshot_gpu_state()
     except Exception as exc:  # noqa: BLE001
-        result.set_exception(exc)
+        LOGGER.exception("GPU probe raised on %s", WORKER_ID)
+        state = _unavailable_gpu_state(f"GPU probe error: {exc!r}")
+    result.set_result(state)
 
 
 async def probe_gpu_state() -> dict[str, Any]:
