@@ -257,3 +257,14 @@ You can simulate a worker over the API alone: claim with `GET /api/jobs/next?wor
   itself: at most once per hour and 3 times in a row by default, or never
   with `-NoDockerRestart`, because it restarts every container on the host. To inspect the
   VM: `docker run --rm --privileged --pid=host alpine:3 nsenter -t 1 -m -- sh`.
+- **Docker Desktop itself gone (2026-12-18)**: about 15 minutes after a
+  clean `docker compose up -d --build`, Docker Desktop stopped and all four
+  containers were down for about an hour, until a manual `docker desktop
+  start`. `com.docker.backend.exe.log` ends abruptly at 12:41:40 local time
+  with no shutdown lines, so the process was killed rather than quit; the host
+  did not reboot. The Claude desktop app updated itself at 12:42, which matches
+  in time but is not established as the cause. The watchdog only logged "docker
+  not responding". It now runs `docker desktop start` on every run where
+  Docker does not answer and no `com.docker.backend` process exists (never
+  with `-NoDockerStart`); a Docker Desktop that is starting or wedged still has
+  that process and is left alone.

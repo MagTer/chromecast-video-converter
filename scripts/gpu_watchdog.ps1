@@ -51,11 +51,32 @@
     when it begins, not on every run. The count resets when a run finds the
     service healthy, or when data/gpu_watchdog.docker-restart is deleted.
 
+    When Docker itself does not answer and Docker Desktop is not running at all
+    (no com.docker.backend process: it was quit, crashed or was killed, as on
+    2026-12-18 when the whole stack stayed down for an hour), the watchdog runs
+    `docker desktop start` on every such run, and logs each attempt and its
+    result. The engine then starts the containers itself (`restart:
+    unless-stopped`) and the next run checks gpu-ffmpeg. It does not start a
+    Docker Desktop whose backend process exists (still starting, or wedged).
+    -NoDockerStart turns this off, for a host where Docker Desktop is quit on
+    purpose or deliberately not started at logon (otherwise it is started
+    within one task interval of logging on). -DockerBackendProcess names the
+    process whose absence means "not running" (default com.docker.backend); a
+    trailing ".exe" is dropped, because Get-Process matches names without it.
+    Known limits: a run that lands between Docker Desktop's front-end starting
+    and its backend process appearing starts it once more; a run can start a
+    Docker Desktop that is quit for its own update or between the steps of a
+    manual `wsl --shutdown` fix; and if the started Docker Desktop keeps the
+    CLI's output open, the attempt is logged as "exit=-1 ... output still open
+    15 s after exit" although the start worked.
+
     Flags reach the script through the launcher: the scheduled task can run
     `wscript //B gpu_watchdog.vbs -NoDockerRestart`, for example.
 
-    Note: this will also revive a container an operator stopped by hand. If you
-    want gpu-ffmpeg to stay stopped, disable the scheduled task first.
+    Note: this will also revive a container an operator stopped by hand, and
+    start a Docker Desktop that was quit by hand. If you want gpu-ffmpeg to
+    stay stopped, disable the scheduled task first; if only Docker Desktop
+    should stay quit, pass -NoDockerStart.
 #>
 [CmdletBinding()]
 param(
@@ -65,7 +86,10 @@ param(
     [int]$DockerRestartCooldownMinutes = 60,
     [int]$MaxDockerRestarts = 3,
     [int]$UnhealthyGraceMinutes = 180,
-    [switch]$NoDockerRestart
+    [switch]$NoDockerRestart,
+    [switch]$NoDockerStart,
+    # Process whose absence means Docker Desktop is not running.
+    [string]$DockerBackendProcess = "com.docker.backend"
 )
 
 # Native commands (docker) report failure through $LASTEXITCODE and write
@@ -128,7 +152,8 @@ $StaleCdiPattern = "failed to fulfil mount request.*/usr/lib/wsl/drivers/"
 # Every docker call is bounded. A wedged engine can make the CLI block forever,
 # and a run stuck in a call would keep holding the lock, so every later run
 # would exit silently and nothing would recover gpu-ffmpeg. The longest run
-# (Docker Desktop restart path, every call at its timeout) is about 40 minutes.
+# (Docker Desktop restart path, every call at its timeout) is about 40 minutes;
+# `docker desktop start` shares the restart's 10-minute timeout.
 $DockerQueryTimeoutSec = 60
 $DockerRecreateTimeoutSec = 300
 $DockerRestartTimeoutSec = 600
@@ -137,8 +162,8 @@ $DockerRestartTimeoutSec = 600
 # Summary }: Out and Err are non-empty lines, Code is -1 on a timeout or a
 # failed start, and Summary reads "failed (exit N)" or "timed out after N s".
 function Invoke-DockerCli([string[]]$DockerArgs, [int]$TimeoutSec) {
-    # Docker Desktop may run as a child of `docker desktop restart`: on a
-    # timeout kill only that CLI, never the engine it may have started.
+    # Docker Desktop may run as a child of `docker desktop restart` or `start`:
+    # on a timeout kill only that CLI, never the engine it may have started.
     $killTree = $DockerArgs[0] -ne "desktop"
     $cmd = Get-Command docker -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $cmd) {
@@ -319,6 +344,27 @@ function Restart-DockerDesktop($State) {
     return $false
 }
 
+# Docker does not answer: start Docker Desktop when it is not running at all.
+# A backend process that exists means it is starting or wedged; starting it
+# again would not help, so that case is left alone. The engine brings the
+# containers back itself (restart: unless-stopped); the next run checks them.
+function Start-DockerDesktopIfStopped {
+    if ($NoDockerStart) { return }
+    # Without the CLI there is nothing to start it with.
+    if (-not (Get-Command docker -CommandType Application -ErrorAction SilentlyContinue)) { return }
+    if (Get-Process -Name $DockerBackendProcess -ErrorAction SilentlyContinue) { return }
+    Write-WatchdogLog "Docker Desktop is not running (no $DockerBackendProcess process); running docker desktop start"
+    $run = Invoke-DockerCli @("desktop", "start") $DockerRestartTimeoutSec
+    $text = (@($run.Out) + @($run.Err)) -join " "
+    if ($run.TimedOut) { $text = "$($run.Summary) $text".Trim() }
+    Write-WatchdogLog "docker desktop start exit=$($run.Code) output: $text"
+}
+
+# Get-Process matches process names without the extension: accept the name as
+# Task Manager shows it, so "com.docker.backend.exe" does not mean "never
+# running" and a start on every run.
+$DockerBackendProcess = $DockerBackendProcess -replace '\.exe$', ''
+
 $problem = Get-ServiceProblem
 # Docker unreachable (e.g. Docker Desktop not started): log the transition
 # once, not every 5-minute run, and log again when it comes back.
@@ -347,6 +393,7 @@ if ($problem -and $problem.Fatal) {
         Write-WatchdogLog "$($problem.Reason); docker not responding, will log again when it is back"
         try { Set-Content -LiteralPath $DockerDownPath -Value (Get-Date).ToString("o") } catch { }
     }
+    Start-DockerDesktopIfStopped
     exit 0
 }
 if (Test-Path -LiteralPath $DockerDownPath) {
