@@ -224,13 +224,15 @@ function Get-ServiceProblem {
     return $null
 }
 
-function Invoke-Recreate {
-    Write-WatchdogLog "running docker compose up -d --force-recreate $Service"
+# -Quiet logs nothing and leaves logging to the caller, so a recreate tried on
+# every run while a stale CDI spec blocks it does not write lines each time.
+function Invoke-Recreate([switch]$Quiet) {
+    if (-not $Quiet) { Write-WatchdogLog "running docker compose up -d --force-recreate $Service" }
     $run = Invoke-DockerCli @("compose", "-f", $ComposeFile, "up", "-d", "--force-recreate", $Service) $DockerRecreateTimeoutSec
     $code = $run.Code
     $text = (@($run.Out) + @($run.Err)) -join " "
     if ($run.TimedOut) { $text = "$($run.Summary) $text".Trim() }
-    Write-WatchdogLog "recovery exit=${code} output: $text"
+    if (-not $Quiet) { Write-WatchdogLog "recovery exit=${code} output: $text" }
     return @{ Code = $code; Output = $text }
 }
 
@@ -407,8 +409,23 @@ if (-not $staleCdi) {
     if (-not $staleCdi) { exit 0 }
     $restartState = Exit-IfRestartBlocked
 } else {
+    # The stale-CDI error is the container's last State.Error and Docker keeps
+    # it until the container is recreated, also after the spec was regenerated
+    # (a Docker Desktop restart that failed or whose result was inconclusive,
+    # or one done by hand). Try a recreate first; restart Docker Desktop only
+    # if the create still fails on the stale spec. Quiet, so a blocked restart
+    # still logs once and not on every run.
+    $result = Invoke-Recreate -Quiet
+    if ($result.Code -eq 0) {
+        Write-WatchdogLog "recovered $Service with a recreate; its stale NVIDIA CDI error was outdated"
+        exit 0
+    }
+    if ($result.Output -notmatch $StaleCdiPattern) {
+        Write-WatchdogLog "recovering $Service ($($problem.Reason)): recreate failed exit=$($result.Code) output: $($result.Output)"
+        exit 0
+    }
     $restartState = Exit-IfRestartBlocked
-    Write-WatchdogLog "recovering $Service ($($problem.Reason))"
+    Write-WatchdogLog "recovering $Service ($($problem.Reason)); a recreate still fails on the stale spec"
 }
 # A restart is about to run; the next block (cooldown) is new and gets logged.
 $restartState.BlockLogged = ""
