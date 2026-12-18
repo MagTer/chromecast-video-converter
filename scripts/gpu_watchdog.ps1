@@ -59,14 +59,24 @@
     unless-stopped`) and the next run checks gpu-ffmpeg. It does not start a
     Docker Desktop whose backend process exists (still starting, or wedged).
     -NoDockerStart turns this off, for a host where Docker Desktop is quit on
-    purpose.
+    purpose or deliberately not started at logon (otherwise it is started
+    within one task interval of logging on). -DockerBackendProcess names the
+    process whose absence means "not running" (default com.docker.backend); a
+    trailing ".exe" is dropped, because Get-Process matches names without it.
+    Known limits: a run that lands between Docker Desktop's front-end starting
+    and its backend process appearing starts it once more; a run can start a
+    Docker Desktop that is quit for its own update or between the steps of a
+    manual `wsl --shutdown` fix; and if the started Docker Desktop keeps the
+    CLI's output open, the attempt is logged as "exit=-1 ... output still open
+    15 s after exit" although the start worked.
 
     Flags reach the script through the launcher: the scheduled task can run
     `wscript //B gpu_watchdog.vbs -NoDockerRestart`, for example.
 
     Note: this will also revive a container an operator stopped by hand, and
     start a Docker Desktop that was quit by hand. If you want gpu-ffmpeg to
-    stay stopped, disable the scheduled task first.
+    stay stopped, disable the scheduled task first; if only Docker Desktop
+    should stay quit, pass -NoDockerStart.
 #>
 [CmdletBinding()]
 param(
@@ -349,6 +359,11 @@ function Start-DockerDesktopIfStopped {
     if ($run.TimedOut) { $text = "$($run.Summary) $text".Trim() }
     Write-WatchdogLog "docker desktop start exit=$($run.Code) output: $text"
 }
+
+# Get-Process matches process names without the extension: accept the name as
+# Task Manager shows it, so "com.docker.backend.exe" does not mean "never
+# running" and a start on every run.
+$DockerBackendProcess = $DockerBackendProcess -replace '\.exe$', ''
 
 $problem = Get-ServiceProblem
 # Docker unreachable (e.g. Docker Desktop not started): log the transition
