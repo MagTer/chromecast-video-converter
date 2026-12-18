@@ -1,5 +1,6 @@
 import asyncio
 import atexit
+import concurrent.futures
 import json
 import logging
 import os
@@ -187,6 +188,65 @@ PROFILES: dict = {}
 OPERATIONAL_CONFIG: dict = {}
 REMOVE_ORIGINAL = False
 GPU_TELEMETRY_INTERVAL = int(os.environ.get("GPU_TELEMETRY_INTERVAL", "30"))
+# The orchestrator treats telemetry older than 90 s as a dead worker (dashboard
+# "worker offline", and the reaper fails its running job); see
+# WORKER_TELEMETRY_STALE_SECONDS in services/orchestrator/app/jobs.py.
+if GPU_TELEMETRY_INTERVAL > 45:
+    LOGGER.warning(
+        "GPU_TELEMETRY_INTERVAL=%ss leaves under two heartbeats per 90 s staleness window; "
+        "the orchestrator may report this worker offline and reap its running job",
+        GPU_TELEMETRY_INTERVAL,
+    )
+# Set by main(). A failed pre-job GPU check requests shutdown through it, so a
+# lost GPU ends the worker after at most two failed job attempts instead of
+# failing every queued job until the telemetry streak reaches the threshold.
+SHUTDOWN_REQUESTED: asyncio.Event | None = None
+# Delay before re-probing a GPU that failed the pre-job check.
+GPU_RECHECK_DELAY_SECONDS = 5.0
+# Per-command timeout for the GPU probe, same as the container healthcheck. A
+# GPU in a bad state can make nvidia-smi hang; a timed-out probe counts as an
+# unavailable GPU. The ffmpeg capability listings (also bounded by it) describe
+# the build, not the GPU, so they run until they succeed once and are cached:
+# a periodic probe is one nvidia-smi call, well inside the budget below.
+GPU_PROBE_COMMAND_TIMEOUT_SECONDS = 10
+# How long one caller waits for a probe, from when it starts waiting. A probe
+# can outlive its subprocess timeouts (a child stuck in uninterruptible sleep
+# cannot be reaped), so a caller stops waiting after this and treats the GPU as
+# unavailable. Kept well below the 90 s staleness window so telemetry still
+# goes out in time.
+GPU_PROBE_TIMEOUT_SECONDS = 25.0
+# A host driver/Docker update can invalidate the /dev/nvidia* mapping of an
+# already-running container; only a restart re-runs the NVIDIA runtime hooks
+# and restores it. After this many consecutive failed GPU probes the worker
+# exits so `restart: unless-stopped` brings it back with a fresh mapping.
+DEFAULT_GPU_UNAVAILABLE_RESTART_THRESHOLD = 3
+
+
+def _parse_restart_threshold(raw: str | None) -> int:
+    """Validate GPU_UNAVAILABLE_RESTART_THRESHOLD (integer >= 1).
+
+    An invalid value must not crash the worker at import (that would put the
+    container in a restart loop), so it falls back to the default with an error.
+    """
+    if raw is None or not raw.strip():
+        return DEFAULT_GPU_UNAVAILABLE_RESTART_THRESHOLD
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        value = 0
+    if value < 1:
+        LOGGER.error(
+            "Invalid GPU_UNAVAILABLE_RESTART_THRESHOLD=%r (must be an integer >= 1); using %d",
+            raw,
+            DEFAULT_GPU_UNAVAILABLE_RESTART_THRESHOLD,
+        )
+        return DEFAULT_GPU_UNAVAILABLE_RESTART_THRESHOLD
+    return value
+
+
+GPU_UNAVAILABLE_RESTART_THRESHOLD = _parse_restart_threshold(
+    os.environ.get("GPU_UNAVAILABLE_RESTART_THRESHOLD")
+)
 LANGUAGE_PREFERENCES: tuple[str, ...] = DEFAULT_LANGUAGE_PREFERENCES
 # Keep in sync with the "chromecast" profile in the orchestrator's
 # DEFAULT_CONFIG (services/orchestrator/app/config.py).
@@ -290,7 +350,13 @@ FFPROBE_ANALYSIS_CMD = [
 ]
 
 
-def _probe_gpu_devices() -> tuple[list[str], list[str]]:
+def _probe_gpu_devices() -> tuple[list[str], list[str], bool]:
+    """List GPUs; the flag says whether nvidia-smi itself confirmed one.
+
+    Only a GPU that nvidia-smi lists counts as usable. Device nodes can outlive
+    a working driver (e.g. "Driver/library version mismatch" after a host driver
+    update), so the ``/dev/nvidia*`` names are a display fallback only.
+    """
     devices: list[str] = []
     errors: list[str] = []
     try:
@@ -299,21 +365,29 @@ def _probe_gpu_devices() -> tuple[list[str], list[str]]:
             check=True,
             capture_output=True,
             text=True,
+            timeout=GPU_PROBE_COMMAND_TIMEOUT_SECONDS,
         )
         for line in result.stdout.splitlines():
             name = line.strip()
             if name:
                 devices.append(name)
+        if not devices:
+            errors.append("nvidia-smi lists no GPU")
     except FileNotFoundError:
         errors.append("nvidia-smi not installed")
-    except subprocess.SubprocessError as exc:
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or "").strip() or f"exit {exc.returncode}"
+        errors.append(f"nvidia-smi probe failed: {detail}")
+    except (subprocess.SubprocessError, OSError) as exc:
+        # OSError: e.g. PermissionError or EIO on a stale runtime-injected binary.
         errors.append(f"nvidia-smi probe failed: {exc}")
 
+    confirmed = bool(devices)
     if not devices:
         for device in sorted(Path("/dev").glob("nvidia[0-9]*")):
             devices.append(device.name)
 
-    return devices, errors
+    return devices, errors, confirmed
 
 
 def _probe_ffmpeg_support() -> tuple[dict[str, Any], list[str]]:
@@ -332,9 +406,10 @@ def _probe_ffmpeg_support() -> tuple[dict[str, Any], list[str]]:
             check=True,
             capture_output=True,
             text=True,
+            timeout=GPU_PROBE_COMMAND_TIMEOUT_SECONDS,
         )
         support["cuda"] = any("cuda" == line.strip().lower() for line in result.stdout.splitlines())
-    except subprocess.SubprocessError as exc:
+    except (subprocess.SubprocessError, OSError) as exc:
         errors.append(f"ffmpeg hwaccel probe failed: {exc}")
 
     try:
@@ -343,9 +418,10 @@ def _probe_ffmpeg_support() -> tuple[dict[str, Any], list[str]]:
             check=True,
             capture_output=True,
             text=True,
+            timeout=GPU_PROBE_COMMAND_TIMEOUT_SECONDS,
         )
         support["nvenc"] = "h264_nvenc" in result.stdout
-    except subprocess.SubprocessError as exc:
+    except (subprocess.SubprocessError, OSError) as exc:
         errors.append(f"ffmpeg encoder probe failed: {exc}")
 
     try:
@@ -354,6 +430,7 @@ def _probe_ffmpeg_support() -> tuple[dict[str, Any], list[str]]:
             check=True,
             capture_output=True,
             text=True,
+            timeout=GPU_PROBE_COMMAND_TIMEOUT_SECONDS,
         )
         filters: set[str] = set()
         for line in result.stdout.splitlines():
@@ -365,18 +442,33 @@ def _probe_ffmpeg_support() -> tuple[dict[str, Any], list[str]]:
         support["scale_cuda"] = "scale_cuda" in filters
         support["scale_npp"] = "scale_npp" in filters
         support["hwupload_cuda"] = "hwupload_cuda" in filters
-    except subprocess.SubprocessError as exc:
+    except (subprocess.SubprocessError, OSError) as exc:
         errors.append(f"ffmpeg filter probe failed: {exc}")
 
     return support, errors
 
 
+# The ffmpeg capability listings from the first probe in which all of them
+# succeeded; see GPU_PROBE_COMMAND_TIMEOUT_SECONDS.
+_FFMPEG_SUPPORT_CACHE: dict[str, Any] | None = None
+
+
 def snapshot_gpu_state() -> dict[str, Any]:
-    devices, device_errors = _probe_gpu_devices()
-    ffmpeg_support, ffmpeg_errors = _probe_ffmpeg_support()
+    """Probe the GPU synchronously. In the event loop use ``probe_gpu_state``."""
+    global _FFMPEG_SUPPORT_CACHE
+    devices, device_errors, confirmed = _probe_gpu_devices()
+    ffmpeg_errors: list[str] = []
+    if _FFMPEG_SUPPORT_CACHE is not None:
+        ffmpeg_support = _FFMPEG_SUPPORT_CACHE
+    else:
+        ffmpeg_support, ffmpeg_errors = _probe_ffmpeg_support()
+        if not ffmpeg_errors:
+            _FFMPEG_SUPPORT_CACHE = ffmpeg_support
     message_parts = device_errors + ffmpeg_errors
     message = "; ".join(message_parts)
-    available = bool(devices) and ffmpeg_support.get("cuda") and ffmpeg_support.get("nvenc")
+    # The ffmpeg listings only show what the build supports, not whether the
+    # GPU works right now; nvidia-smi is the runtime check.
+    available = bool(confirmed and ffmpeg_support.get("cuda") and ffmpeg_support.get("nvenc"))
     if not available and not message:
         message = "CUDA devices or NVENC encoder not detected"
     return {
@@ -388,6 +480,80 @@ def snapshot_gpu_state() -> dict[str, Any]:
         "checked_at": datetime.now(timezone.utc).isoformat(),
         "tonemap_cuda_available": bool(ffmpeg_support.get("tonemap_cuda")),
     }
+
+
+def _unavailable_gpu_state(message: str) -> dict[str, Any]:
+    return {
+        "available": False,
+        "devices": [],
+        "cuda_available": False,
+        "nvenc_available": False,
+        "message": message,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "tonemap_cuda_available": False,
+    }
+
+
+# The probe currently running (its future and time.monotonic() start), shared
+# by every caller while it runs; see probe_gpu_state.
+_GPU_PROBE_INFLIGHT: tuple[concurrent.futures.Future, float] | None = None
+
+
+def _run_gpu_probe(result: concurrent.futures.Future) -> None:
+    # The caller marked ``result`` RUNNING before starting this thread, so it
+    # cannot have been cancelled and set_result cannot fail. An unexpected
+    # error is a failed probe, not an exception: raised, it would skip the
+    # telemetry loop's unavailable streak and the self-heal would never fire.
+    try:
+        state = snapshot_gpu_state()
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.exception("GPU probe raised on %s", WORKER_ID)
+        state = _unavailable_gpu_state(f"GPU probe error: {exc!r}")
+    result.set_result(state)
+
+
+async def probe_gpu_state() -> dict[str, Any]:
+    """Run ``snapshot_gpu_state`` without blocking the event loop.
+
+    The probe runs in a daemon thread: a nvidia-smi stuck in uninterruptible
+    sleep can block it past its subprocess timeout, and a daemon thread neither
+    stalls telemetry and the job loop nor keeps the process from exiting for
+    the GPU-loss restart. A caller arriving while a probe runs (the telemetry
+    loop and the pre-job check can overlap, and a re-check can follow a probe
+    that is merely slow) joins that probe instead of starting another, so a
+    stuck probe never piles up threads. Every caller waits up to
+    ``GPU_PROBE_TIMEOUT_SECONDS`` from its own start; a caller that runs out
+    gets the GPU reported unavailable, which counts toward the restart
+    threshold.
+    """
+    global _GPU_PROBE_INFLIGHT
+    now = time.monotonic()
+    inflight = _GPU_PROBE_INFLIGHT
+    if inflight is not None and not inflight[0].done():
+        result, started = inflight
+    else:
+        result = concurrent.futures.Future()
+        # RUNNING before any caller can await it: a caller that stops waiting
+        # (timeout, or its task cancelled at shutdown) then cannot cancel the
+        # result the other callers share.
+        result.set_running_or_notify_cancel()
+        _GPU_PROBE_INFLIGHT = (result, now)
+        started = now
+        threading.Thread(
+            target=_run_gpu_probe, args=(result,), name="gpu-probe", daemon=True
+        ).start()
+    try:
+        return await asyncio.wait_for(
+            asyncio.wrap_future(result), timeout=GPU_PROBE_TIMEOUT_SECONDS
+        )
+    except asyncio.TimeoutError:
+        age = time.monotonic() - started
+        LOGGER.error(
+            "GPU probe on %s still running after %.0fs; treating the GPU as unavailable",
+            WORKER_ID,
+            age,
+        )
+        return _unavailable_gpu_state(f"GPU probe hung for {age:.0f}s")
 
 
 def require_gpu(gpu_state: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -809,23 +975,92 @@ async def publish_worker_telemetry(
         LOGGER.debug("Failed to publish GPU telemetry: %s", exc)
 
 
-async def telemetry_loop(client: httpx.AsyncClient, worker_id: str) -> None:
+async def telemetry_loop(
+    client: httpx.AsyncClient,
+    worker_id: str,
+    shutdown: asyncio.Event,
+    interval: float | None = None,
+    gpu_seen: asyncio.Event | None = None,
+) -> None:
+    """Publish GPU telemetry and self-heal a lost GPU device mapping.
+
+    When the GPU is unavailable for `GPU_UNAVAILABLE_RESTART_THRESHOLD`
+    consecutive probes the worker can never recover on its own (the running
+    container's device nodes are stale), so it signals shutdown; the container
+    restart policy then re-runs the NVIDIA runtime hooks and re-injects them.
+
+    The loop keeps publishing after signalling: main() only checks shutdown
+    between jobs, so an in-flight encode (which can survive a flaky probe)
+    finishes first, and without a heartbeat the orchestrator's dead-worker
+    reaper would fail that live job after WORKER_TELEMETRY_STALE_SECONDS.
+    main() cancels this task once it exits.
+
+    ``gpu_seen`` is set on the first successful probe; main() claims no job
+    before that, so a worker restarted onto a host whose GPU never comes back
+    does not fail one queued job per restart.
+    """
+    sleep_for = interval if interval is not None else max(GPU_TELEMETRY_INTERVAL, 5)
+    unavailable_streak = 0
     while True:
         try:
-            gpu_state = snapshot_gpu_state()
+            gpu_state = await probe_gpu_state()
+            # Decide before publishing: a publish that hangs or raises must not
+            # keep a lost GPU from counting toward the restart threshold.
+            if gpu_state.get("available"):
+                unavailable_streak = 0
+                if gpu_seen is not None:
+                    gpu_seen.set()
+            else:
+                unavailable_streak += 1
+                if (
+                    unavailable_streak >= GPU_UNAVAILABLE_RESTART_THRESHOLD
+                    and not shutdown.is_set()
+                ):
+                    LOGGER.error(
+                        "GPU unavailable on %s for %d consecutive checks (%s); exiting after "
+                        "any in-flight job so the container restarts and the NVIDIA runtime "
+                        "re-injects the devices",
+                        worker_id,
+                        unavailable_streak,
+                        gpu_state.get("message") or "unknown",
+                    )
+                    shutdown.set()
             await publish_worker_telemetry(client, worker_id, gpu_state)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             LOGGER.warning("Telemetry loop error: %s", exc)
-        await asyncio.sleep(max(GPU_TELEMETRY_INTERVAL, 5))
+        await asyncio.sleep(sleep_for)
 
 
 async def _ensure_gpu_ready(client: httpx.AsyncClient, job_id: str) -> bool:
-    gpu_state = snapshot_gpu_state()
+    gpu_state = await probe_gpu_state()
+    try:
+        require_gpu(gpu_state)
+        return True
+    except RuntimeError as exc:
+        # A single probe can be flaky (the reason the telemetry loop has a
+        # threshold); confirm the loss before failing the job and exiting.
+        LOGGER.warning(
+            "GPU check failed before job %s (%s); re-checking in %ss",
+            job_id[:8],
+            exc,
+            GPU_RECHECK_DELAY_SECONDS,
+        )
+    await asyncio.sleep(GPU_RECHECK_DELAY_SECONDS)
+    gpu_state = await probe_gpu_state()
     try:
         require_gpu(gpu_state)
     except RuntimeError as exc:
         message = f"GPU unavailable: {exc}"
         LOGGER.error("%s", message)
+        # Request the exit before the HTTP calls, which can hang or raise.
+        if SHUTDOWN_REQUESTED is not None and not SHUTDOWN_REQUESTED.is_set():
+            LOGGER.error(
+                "GPU check failed twice before job %s on %s; exiting so the container restarts "
+                "with a fresh GPU mapping instead of failing the rest of the queue",
+                job_id[:8],
+                WORKER_ID,
+            )
+            SHUTDOWN_REQUESTED.set()
         await publish_worker_telemetry(client, WORKER_ID, gpu_state)
         await update_job_status(client, job_id, "failed", 0, message)
         return False
@@ -877,10 +1112,21 @@ def _build_output_path(source: Path) -> Path:
 def _temporary_output_path(output_path: Path) -> Path:
     """Path ffmpeg writes to before the validated output is atomically renamed.
 
-    The ``.mp4`` suffix lets ffmpeg infer the muxer, and the inherited
-    ``-chromecast`` prefix keeps the orchestrator's scanner from treating an
-    in-progress file as a finished output (see ``should_track_file`` and
-    ``is_converted``).
+    The ``.part`` suffix (trailing, so the final extension is no longer a video
+    one) keeps media servers such as Jellyfin from picking up the in-progress
+    file, while the inherited ``-chromecast`` stem keeps the orchestrator's
+    scanner from treating it as a finished output (see ``should_track_file``
+    and ``is_converted``). ffmpeg can no longer infer the muxer from the name,
+    so the builder passes ``-f mp4`` explicitly.
+    """
+    return output_path.with_name(f"{output_path.name}.part")
+
+
+def _legacy_temporary_output_path(output_path: Path) -> Path:
+    """Pre-``.mp4.part`` scratch name (``X-chromecast.part.mp4``).
+
+    An encode interrupted before the rename shipped can leave one behind; it
+    still ends in ``.mp4``, so Jellyfin lists it as a video until removed.
     """
     return output_path.with_name(f"{output_path.stem}.part{output_path.suffix}")
 
@@ -910,18 +1156,75 @@ def _existing_sidecars(output_path: Path) -> list[Path]:
     )
 
 
-async def _extract_text_subtitles(source: Path, output_path: Path, analysis: dict) -> list[Path]:
+def _make_builder(analysis: dict, source: Path, output_path: Path) -> FFmpegBuilder:
+    return FFmpegBuilder(
+        analysis,
+        source,
+        output_path,
+        PROFILES,
+        FFMPEG_CAPABILITIES,
+        HOST_ENVIRONMENT,
+        language_preferences=LANGUAGE_PREFERENCES,
+    )
+
+
+def _embedded_subtitle_input_indices(builder: FFmpegBuilder) -> set[int]:
+    """Source subtitle indices the builder embeds in the output.
+
+    Falls back to an empty set when the builder cannot report a selection, so
+    the failure mode is the old behaviour (extract all sidecars) rather than
+    dropping a subtitle.
+    """
+    selected = getattr(builder, "selected_subtitle_streams", None)
+    if selected is None:
+        selector = getattr(builder, "select_subtitle_streams", None)
+        if selector is None:
+            return set()
+        selected, _ = selector()
+    return {stream.input_index for stream in selected}
+
+
+def _remove_duplicate_sidecar(stale: Path) -> None:
+    # Best effort, like the rest of the extraction: a sidecar held open or on
+    # a read-only share must not fail a finished job.
+    if not stale.exists():
+        return
+    try:
+        stale.unlink(missing_ok=True)
+        LOGGER.info("Removed duplicate sidecar %s for embedded track", stale)
+    except OSError as exc:
+        LOGGER.warning("Could not remove duplicate sidecar %s: %s", stale, exc)
+
+
+async def _extract_text_subtitles(
+    source: Path,
+    output_path: Path,
+    analysis: dict,
+    skip_stream_indices: set[int] | None = None,
+) -> list[Path]:
     """Export text subtitles in preferred languages as .srt sidecars.
 
     Bitmap subtitles (PGS/VobSub) cannot become text without OCR; they are
     covered by the delete gate instead. Extraction failures never fail the
-    conversion job.
+    conversion job. ``skip_stream_indices`` holds subtitle streams already
+    embedded in the output, whose sidecars would only duplicate the muxed track.
     """
     extracted: list[Path] = []
+    skip = skip_stream_indices or set()
     for position, stream in enumerate(_subtitle_streams(analysis)):
         if not _is_text_subtitle(stream):
             continue
         language = (stream.get("tags") or {}).get("language")
+        if position in skip:
+            LOGGER.info(
+                "Subtitle stream 0:s:%s of %s is embedded in the output; skipping sidecar",
+                position,
+                source,
+            )
+            # A sidecar written for this track by an older conversion would
+            # duplicate the muxed track; it is redundant now, so remove it.
+            _remove_duplicate_sidecar(_subtitle_sidecar_path(output_path, position, language))
+            continue
         if language and language.lower() not in EXPORT_SUBTITLE_LANGUAGES:
             continue
         sidecar = _subtitle_sidecar_path(output_path, position, language)
@@ -1183,6 +1486,10 @@ async def process_job(client: httpx.AsyncClient, job: dict) -> None:  # noqa: C9
 
         if not job.get("force", False) and await _validate_output(output_path, duration):
             message = f"Output already present at {output_path}; skipping encode"
+            # Skip nothing here: we cannot tell which source track an existing
+            # output embeds (a plain and an SDH track of one language probe
+            # alike), and a wrong skip would lose a track the delete gate then
+            # counts as preserved. A duplicate sidecar is the safe failure.
             sidecars = await _extract_text_subtitles(playback_target, output_path, analysis)
             compliance = await _probe_output_compliance(output_path)
             subtitle_report = await _subtitle_report(
@@ -1214,15 +1521,13 @@ async def process_job(client: httpx.AsyncClient, job: dict) -> None:  # noqa: C9
         # Clean up any partial file left behind by a crashed/aborted attempt so
         # ffmpeg never appends to stale data.
         writing_path.unlink(missing_ok=True)
-        builder = FFmpegBuilder(
-            analysis,
-            playback_target,
-            writing_path,
-            PROFILES,
-            FFMPEG_CAPABILITIES,
-            HOST_ENVIRONMENT,
-            language_preferences=LANGUAGE_PREFERENCES,
-        )
+        legacy = _legacy_temporary_output_path(output_path)
+        try:
+            legacy.unlink(missing_ok=True)
+        except OSError as exc:
+            # Only a leftover; it no longer blocks the encode.
+            LOGGER.warning("Could not remove leftover %s: %s", legacy, exc)
+        builder = _make_builder(analysis, playback_target, writing_path)
         try:
             command = builder.build()
         except RuntimeError as exc:
@@ -1271,7 +1576,12 @@ async def process_job(client: httpx.AsyncClient, job: dict) -> None:  # noqa: C9
             # Publish only fully-validated output so a scan can never mistake a
             # partial encode for a finished one (which queued spurious verifies).
             _finalize_output(writing_path, output_path)
-            sidecars = await _extract_text_subtitles(playback_target, output_path, analysis)
+            sidecars = await _extract_text_subtitles(
+                playback_target,
+                output_path,
+                analysis,
+                skip_stream_indices=_embedded_subtitle_input_indices(builder),
+            )
             compliance = await _probe_output_compliance(output_path)
             subtitle_report = await _subtitle_report(
                 playback_target, output_path, source_analysis=analysis, sidecars=sidecars
@@ -1335,6 +1645,7 @@ async def process_job(client: httpx.AsyncClient, job: dict) -> None:  # noqa: C9
 
 
 async def main() -> None:
+    global SHUTDOWN_REQUESTED
     LOGGER.info(
         "GPU worker starting; polling %s every %ss (log level %s)",
         ORCHESTRATOR_URL,
@@ -1343,9 +1654,25 @@ async def main() -> None:
     )
     last_pause_reason: Optional[str] = None
     async with httpx.AsyncClient(base_url=ORCHESTRATOR_URL, timeout=30.0) as client:
-        telemetry_task = asyncio.create_task(telemetry_loop(client, WORKER_ID))
+        shutdown = asyncio.Event()
+        SHUTDOWN_REQUESTED = shutdown
+        gpu_seen = asyncio.Event()
+        telemetry_task = asyncio.create_task(
+            telemetry_loop(client, WORKER_ID, shutdown, gpu_seen=gpu_seen)
+        )
+        waiting_logged = False
         try:
-            while True:
+            while not shutdown.is_set():
+                if not gpu_seen.is_set():
+                    # Claim nothing until a probe has seen the GPU: a restart
+                    # onto a host whose GPU is still gone must not fail a job.
+                    if not waiting_logged:
+                        LOGGER.info(
+                            "Worker %s waiting for a working GPU before claiming jobs", WORKER_ID
+                        )
+                        waiting_logged = True
+                    await asyncio.sleep(1)
+                    continue
                 paused, reason = await queue_paused(client)
                 if paused:
                     if reason != last_pause_reason:
@@ -1369,6 +1696,10 @@ async def main() -> None:
                 finally:
                     await acknowledge_job(client, job["id"], delivery_id)
                 await asyncio.sleep(1)
+            LOGGER.error(
+                "GPU worker %s shutting down so the container restarts with a fresh GPU mapping",
+                WORKER_ID,
+            )
         finally:
             telemetry_task.cancel()
             with suppress(asyncio.CancelledError):

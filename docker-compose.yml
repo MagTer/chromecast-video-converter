@@ -4,8 +4,13 @@ services:
       context: ./services/orchestrator
       dockerfile: Dockerfile
     image: chromecast-video-converter/orchestrator:dev
+    # Start with Docker after a host/Docker restart. depends_on is not honoured
+    # then, so the policy also covers a start before redis is up.
+    restart: unless-stopped
+    # Localhost only: the dashboard/API has no auth and can delete originals
+    # (see docs/user/02_configuration.md "Security & network exposure").
     ports:
-      - "9000:9000"
+      - "127.0.0.1:9000:9000"
     volumes:
       - ./services/orchestrator/app:/app/app:ro
       - ./config:/app/config
@@ -27,6 +32,7 @@ services:
       context: ./services/folder-watcher
       dockerfile: Dockerfile
     image: chromecast-video-converter/folder-watcher:dev
+    restart: unless-stopped
     depends_on:
       - orchestrator
     volumes:
@@ -46,6 +52,23 @@ services:
       dockerfile: Dockerfile
     image: chromecast-video-converter/gpu-ffmpeg:dev
     gpus: all
+    # Recreate-with-fresh-mapping safety net: a host driver/Docker update can
+    # leave a running container without /dev/nvidia* (see AGENTS.md "GPU device
+    # loss"). The worker exits after sustained failed GPU probes and this policy
+    # brings it back. The healthcheck shows "unhealthy" in `docker ps` only
+    # while an in-flight job delays that exit; otherwise the restart count does.
+    # Caveat: the policy restarts on process exit only. If the NVIDIA runtime
+    # hook crashes at container-create time the container stays down
+    # (2026-10-22); the healthcheck cannot report that, since it only runs in a
+    # running container (`docker ps -a` shows it as Created/Exited). Recovery is
+    # external: scripts/gpu_watchdog.ps1.
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "nvidia-smi -L >/dev/null 2>&1 || exit 1"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
     volumes:
       - ${PATH_MOVIES}:/media/movies
       - ${PATH_SERIES}:/media/series
@@ -61,6 +84,7 @@ services:
 
   redis:
     image: redis:8
+    restart: unless-stopped
     volumes:
       - redis_data:/data
 

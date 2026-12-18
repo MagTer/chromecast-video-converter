@@ -3,7 +3,7 @@ import re
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Sequence, cast
 
 from .capabilities import EncoderCapabilities, FfmpegCapabilities
 
@@ -18,6 +18,22 @@ CHROMECAST_MAX_WIDTH = 1920
 CHROMECAST_MAX_HEIGHT = 1080
 CHROMECAST_MAX_FPS = 60
 DEFAULT_TARGET_RESOLUTION = (1280, 720)
+
+# Explicit NVDEC decoders. The generic ``-hwaccel cuda`` path (native decoder +
+# CUDA hwaccel) rejects some streams with ``CUDA_ERROR_INVALID_VALUE`` where the
+# dedicated CUVID decoder succeeds (e.g. odd-width H.264).
+CUVID_DECODERS = {
+    "h264": "h264_cuvid",
+    "hevc": "hevc_cuvid",
+    "vp8": "vp8_cuvid",
+    "vp9": "vp9_cuvid",
+    "av1": "av1_cuvid",
+    "mpeg1video": "mpeg1_cuvid",
+    "mpeg2video": "mpeg2_cuvid",
+    "mpeg4": "mpeg4_cuvid",
+    "vc1": "vc1_cuvid",
+    "mjpeg": "mjpeg_cuvid",
+}
 
 INTERLACED_FIELD_ORDERS = {"tt", "bb", "tb", "bt"}
 
@@ -105,12 +121,32 @@ class VideoStreamInfo:
             return None
         return value if value > 0 else None
 
+    # Explicit colour-transfer tags. HDR10 uses PQ (smpte2084), HLG uses
+    # arib-std-b67; everything here is unambiguously SDR.
+    _HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
+    _SDR_TRANSFERS = {
+        "bt709",
+        "bt601",
+        "smpte170m",
+        "smpte240m",
+        "bt470bg",
+        "bt470m",
+        "linear",
+        "iec61966-2-1",
+        "iec61966-2-4",
+    }
+
     def is_hdr(self) -> bool:
-        if self.color_transfer and self.color_transfer.lower() in {
-            "smpte2084",
-            "arib-std-b67",
-        }:
+        transfer = (self.color_transfer or "").lower()
+        if transfer in self._HDR_TRANSFERS:
             return True
+        if transfer in self._SDR_TRANSFERS:
+            # Explicitly tagged SDR. Residual mastering/CLL side data (copied
+            # from an HDR source, or left behind by a tonemap) must not make the
+            # stream look like HDR.
+            return False
+        # Untagged/unknown transfer (e.g. Dolby Vision without VUI tags): fall
+        # back to the HDR side data the decoder reported.
         if self.side_data_list:
             for item in self.side_data_list:
                 if item.get("side_data_type", "").lower() in {
@@ -236,6 +272,9 @@ class FFmpegBuilder:
         self.host_environment = host_environment
         self.language_preferences = tuple(language_preferences or DEFAULT_LANGUAGE_PREFERENCES)
         self.embed_subtitles = not bool(analysis.get("skip_embedded_subtitles"))
+        # Populated by build(); lets the worker skip sidecars for tracks that
+        # are already muxed into the output (see select_subtitle_streams).
+        self.selected_subtitle_streams: list[SubtitleStreamInfo] | None = None
 
     # --------------- Language helpers --------------- #
     def _normalize_language(self, language: str | None) -> str | None:
@@ -436,7 +475,7 @@ class FFmpegBuilder:
 
     def _build_disposition_flags(
         self,
-        mapped_streams: list[AudioStreamInfo | SubtitleStreamInfo],
+        mapped_streams: Sequence[AudioStreamInfo | SubtitleStreamInfo],
         default_idx: int | None,
         stream_type: str,
     ) -> list[str]:
@@ -528,7 +567,12 @@ class FFmpegBuilder:
         ):
             if decode_type == "gpu":
                 filters.append("hwdownload")
-                filters.append("format=p010le" if is_high_bit_depth else "format=yuv420p")
+                # hwdownload can only map a frame to its native software format
+                # (nv12 for 8-bit CUDA surfaces, p010le for 10-bit); requesting
+                # yuv420p here fails with "Invalid output format ... for hwframe
+                # download". The format filter at the end of this chain (nv12
+                # for NVENC, yuv420p for a CPU encode) does the conversion.
+                filters.append("format=p010le" if is_high_bit_depth else "format=nv12")
             if is_interlaced:
                 cpu_deinterlace_filter = self._cpu_deinterlace_filter()
                 if cpu_deinterlace_filter:
@@ -538,16 +582,24 @@ class FFmpegBuilder:
                         "Interlaced content detected but no deinterlace filter is available"
                     )
             if use_cpu_tonemap:
+                # Tonemap at the final frame size. zscale aborts on odd
+                # dimensions for 4:2:0 ("image dimensions must be divisible by
+                # subsampling factor"), and force_divisible_by=2 here fixes that
+                # before the zscale/tonemap chain instead of after it. Doing the
+                # downscale first also makes tonemapping 4K HDR inputs far
+                # cheaper.
+                filters.append(f"scale={self._scale_dimension_args(target_width, target_height)}")
                 filters.extend(self._cpu_tonemap_filters(video_stream))
             # Scale after hwupload only when the pipeline explicitly asks for GPU
             # scaling and the encode also happens on the GPU.
             scale_after_upload = (
-                needs_scaling
+                not use_cpu_tonemap
+                and needs_scaling
                 and scale_type == "gpu"
                 and encode_type == "gpu"
                 and gpu_scale_filter is not None
             )
-            if needs_scaling and not scale_after_upload:
+            if needs_scaling and not scale_after_upload and not use_cpu_tonemap:
                 filters.append(f"scale={self._scale_dimension_args(target_width, target_height)}")
             if fps_fragment:
                 filters.append(fps_fragment)
@@ -638,6 +690,13 @@ class FFmpegBuilder:
             "zscale=t=linear:npl=100",
             "tonemap=hable:desat=0",
             "zscale=p=bt709:t=bt709:m=bt709:r=tv",
+            # Drop the HDR static metadata the decoder exposed as frame side
+            # data. The encoder would otherwise re-emit it (as SEI) and the MP4
+            # muxer would write mdcv/clli boxes, making an SDR output still
+            # carry HDR metadata.
+            "sidedata=delete:type=MASTERING_DISPLAY_METADATA",
+            "sidedata=delete:type=CONTENT_LIGHT_LEVEL",
+            "sidedata=delete:type=DYNAMIC_HDR_PLUS",
         ]
 
     def _cpu_deinterlace_filter(self) -> str | None:
@@ -675,6 +734,24 @@ class FFmpegBuilder:
             return str(int(fps))
         return f"{fps:.3f}".rstrip("0").rstrip(".")
 
+    def _cuvid_decoder(self) -> str | None:
+        """Return the explicit CUVID decoder for the primary video stream, if any.
+
+        The generic ``-hwaccel cuda`` path lets the native decoder negotiate the
+        CUDA hwaccel and fails on some streams; an explicit ``{codec}_cuvid``
+        decoder is more robust and still produces CUDA frames.
+        """
+        for stream in self.analysis.get("streams", []) or []:
+            if stream.get("codec_type") != "video":
+                continue
+            if (stream.get("disposition") or {}).get("attached_pic"):
+                continue
+            candidate = CUVID_DECODERS.get((stream.get("codec_name") or "").lower())
+            if candidate and candidate in self.ffmpeg_capabilities.decoders:
+                return candidate
+            return None
+        return None
+
     def _ffmpeg_base_command(self, decode_type: str) -> list[str]:
         command = ["ffmpeg", "-y"]
         if decode_type == "gpu":
@@ -686,8 +763,38 @@ class FFmpegBuilder:
                     "cuda",
                 ]
             )
+            cuvid = self._cuvid_decoder()
+            if cuvid:
+                command.extend(["-c:v", cuvid])
         command.extend(["-i", str(self.input_path)])
         return command
+
+    def select_subtitle_streams(self) -> tuple[list[SubtitleStreamInfo], int | None]:
+        """Subtitle streams that will be embedded in the output.
+
+        Bitmap codecs are dropped (no text without OCR) and nothing is selected
+        when embedding is disabled for the analysis. The returned input indices
+        let the worker skip sidecar exports for tracks already muxed into the
+        MP4 — otherwise the same subtitle shows up twice (muxed track plus an
+        equivalent .srt).
+        """
+        _, _, subtitle_streams = self._parse_streams(self.analysis.get("streams", []) or [])
+        valid_subs: list[SubtitleStreamInfo] = []
+        for sub in subtitle_streams:
+            codec = (sub.codec_name or "").lower()
+            if codec in SUPPORTED_SUBTITLE_CODECS:
+                valid_subs.append(sub)
+            else:
+                LOGGER.warning(
+                    "Skipping unsupported bitmap subtitle stream %s (codec %s)",
+                    sub.input_index,
+                    codec,
+                )
+        if not self.embed_subtitles:
+            LOGGER.info("Skipping embedded subtitles (extraction flagged) for %s", self.input_path)
+            return [], None
+        selected, default_idx = self._select_priority_streams(valid_subs)
+        return cast("list[SubtitleStreamInfo]", selected), default_idx
 
     # --------------- Build --------------- #
     def build(self) -> list[str]:  # noqa: C901
@@ -696,7 +803,7 @@ class FFmpegBuilder:
         encode_type = (pipeline.get("encode_type") or "gpu").lower()
 
         streams = self.analysis.get("streams", []) or []
-        video_streams, audio_streams, subtitle_streams = self._parse_streams(streams)
+        video_streams, audio_streams, _ = self._parse_streams(streams)
         video_stream = video_streams[0] if video_streams else None
 
         # Smart Bitrate Clamping. Prefer the video stream's own bitrate; the
@@ -748,25 +855,9 @@ class FFmpegBuilder:
                     profile.bitrate = str(max_br)
 
         # Robust Subtitle Handling
-        valid_subs = []
-        for sub in subtitle_streams:
-            codec = (sub.codec_name or "").lower()
-            if codec in SUPPORTED_SUBTITLE_CODECS:
-                valid_subs.append(sub)
-            else:
-                LOGGER.warning(
-                    "Skipping unsupported bitmap subtitle stream %s (codec %s)",
-                    sub.input_index,
-                    codec,
-                )
-        subtitle_streams = valid_subs
-
         selected_audio, default_audio_idx = self._select_priority_streams(audio_streams)
-        selected_subtitles, default_sub_idx = self._select_priority_streams(subtitle_streams)
-        if not self.embed_subtitles:
-            LOGGER.info("Skipping embedded subtitles (extraction flagged) for %s", self.input_path)
-            selected_subtitles = []
-            default_sub_idx = None
+        selected_subtitles, default_sub_idx = self.select_subtitle_streams()
+        self.selected_subtitle_streams = selected_subtitles
 
         # 1. Base Command (Input)
         command: list[str] = self._ffmpeg_base_command(decode_type)
@@ -919,7 +1010,9 @@ class FFmpegBuilder:
 
         if tonemapped:
             # The zscale/tonemap chain converts to BT.709; tag the output so
-            # players do not misinterpret the stream as BT.2020/PQ.
+            # players do not misinterpret the stream as BT.2020/PQ. HDR static
+            # metadata is stripped inside the filter chain (sidedata=delete) so
+            # the encoder/muxer cannot re-emit it.
             main_options.extend(
                 [
                     "-colorspace:v",
@@ -956,6 +1049,9 @@ class FFmpegBuilder:
         # 4. Assemble Command
         # Add main output options + main output path
         command.extend(main_options)
+        # The output may be written to a trailing-".part" scratch file whose
+        # extension does not imply a muxer, so name the container explicitly.
+        command.extend(["-f", "mp4"])
         command.append(str(self.output_path))
 
         return command

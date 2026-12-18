@@ -56,7 +56,7 @@ Events are processed in order. Non-media files are ignored; delete events immedi
 | Acknowledge delivery | `POST /api/jobs/{id}/ack` | Body `{ "delivery_id": "..." }`. Required after a worker finishes handling a job. |
 | Clear processed | `POST /api/jobs/clear` | Removes `completed`/`failed` jobs from Redis. |
 | Purge inactive | `POST /api/jobs/purge-inactive` | Sweeps jobs that never transitioned to `running`. Useful after hard worker crashes. |
-| Queue state | `GET /api/queue/state` | Returns pause status, reason, depth, and worker telemetry summary. |
+| Queue state | `GET /api/queue/state` | Returns pause status, reason, depth, and the worker telemetry summary (same shape as `workers` in `GET /api/metrics`, including `online`/`stale` counts and per-worker `stale`/`age_seconds`). |
 | Pause queue | `POST /api/queue/pause` `{ "reason": "maintenance" }` |
 | Resume queue | `POST /api/queue/resume` |
 
@@ -86,7 +86,7 @@ Events are processed in order. Non-media files are ignored; delete events immedi
 
 - `GET /ws` — multiplexed channel for `job-update`, `entry-update`, and `library-update` payloads. Clients should echo small keep-alive messages and reconnect on close.
 - `POST /api/workers/telemetry` — GPU workers post `{ "worker_id": "...", "hostname": "...", "gpu_available": true, "ffmpeg_version": "...", "tonemap_cuda": true, ... }`. The server keeps the latest payload per worker ID.
-- `GET /api/metrics` — returns `{ "jobs": { "pending": N, ... }, "workers": { "workers": W, "available": A, "telemetry": [...] } }` for dashboards or Prometheus exporters.
+- `GET /api/metrics` — returns `{ "jobs": { "pending": N, ... }, "workers": { "workers": W, "online": O, "available": A, "stale": S, "telemetry": [...] } }` for dashboards or Prometheus exporters. A worker whose latest telemetry is older than `WORKER_TELEMETRY_STALE_SECONDS` (90 s, the same threshold as the dead-worker reaper) counts as `stale`; `workers` counts every known worker, `online` only fresh ones, and `available` only fresh ones reporting `gpu_available`. Each `telemetry[]` entry is the worker's last payload plus `stale` (bool) and `age_seconds`.
 
 ## Health
 

@@ -5,12 +5,13 @@ from typing import Iterable
 sys.path.append(str(Path(__file__).parents[1]))
 
 from app.capabilities import EncoderCapabilities, FfmpegCapabilities
-from app.ffmpeg_builder import FFmpegBuilder
+from app.ffmpeg_builder import FFmpegBuilder, VideoStreamInfo
 
 
 def make_capabilities(
     filters: Iterable[str] | None = None,
     hwaccels: Iterable[str] | None = None,
+    decoders: Iterable[str] | None = None,
 ) -> FfmpegCapabilities:
     default_filters = {
         "scale_npp",
@@ -33,7 +34,7 @@ def make_capabilities(
         skip_detection=True,
         filters=set(filters or default_filters),
         encoders={"h264_nvenc", "libx264", "aac"},
-        decoders={"h264", "hevc", "aac"},
+        decoders=set(decoders or {"h264", "hevc", "aac"}),
         hwaccels=set(hwaccels or ["cuda"]),
         encoder_capabilities={"h264_nvenc": encoder_info},
     )
@@ -370,6 +371,53 @@ def test_embedded_subtitles(tmp_path):
     assert "srt" not in command
 
 
+def test_build_records_embedded_subtitle_indices(tmp_path):
+    analysis = {
+        "profile": "chromecast",
+        "streams": [
+            {"codec_type": "video"},
+            {"codec_type": "audio", "tags": {"language": "eng"}},
+            {"codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "eng"}},
+            {
+                "codec_type": "subtitle",
+                "codec_name": "subrip",
+                "tags": {"language": "eng", "title": "SDH"},
+            },
+        ],
+    }
+    builder = FFmpegBuilder(
+        analysis,
+        tmp_path / "in.mkv",
+        tmp_path / "out.mp4",
+        PROFILES,
+        make_capabilities(),
+        {"is_wsl2": False},
+    )
+    builder.build()
+
+    assert [s.input_index for s in builder.selected_subtitle_streams] == [0]
+
+
+def test_select_subtitle_streams_empty_when_embedding_disabled(tmp_path):
+    analysis = {
+        "profile": "chromecast",
+        "skip_embedded_subtitles": True,
+        "streams": [
+            {"codec_type": "video"},
+            {"codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "eng"}},
+        ],
+    }
+    builder = FFmpegBuilder(
+        analysis,
+        tmp_path / "in.mkv",
+        tmp_path / "out.mp4",
+        PROFILES,
+        make_capabilities(),
+        {"is_wsl2": False},
+    )
+    assert builder.select_subtitle_streams() == ([], None)
+
+
 def _build_command(analysis, tmp_path, profiles=None, capabilities=None):
     builder = FFmpegBuilder(
         analysis,
@@ -550,3 +598,117 @@ def test_max_fps_is_clamped_to_chromecast_limit(tmp_path):
     vf = _vf(command)
     assert vf is not None
     assert "fps=60" in vf
+
+
+def _hdr_analysis(**overrides):
+    return _video_analysis(
+        codec_name="hevc",
+        pix_fmt="yuv420p10le",
+        bits_per_raw_sample="10",
+        color_space="bt2020nc",
+        color_primaries="bt2020",
+        color_transfer="smpte2084",
+        **overrides,
+    )
+
+
+def test_hdr_tonemap_scales_before_zscale(tmp_path):
+    """Odd source dimensions must be made even before zscale runs.
+
+    1329x720 is exactly the kind of odd-width HDR file zscale aborts on
+    ("image dimensions must be divisible by subsampling factor"); the scale
+    filter has force_divisible_by=2 and must come first.
+    """
+    command = _build_command(_hdr_analysis(width=1329, height=720), tmp_path)
+    vf = _vf(command)
+    assert vf is not None
+
+    scale_idx = vf.find("scale=")
+    zscale_idx = vf.find("zscale=")
+    assert scale_idx != -1, vf
+    assert zscale_idx != -1, vf
+    assert scale_idx < zscale_idx, vf
+    assert "force_divisible_by=2" in vf
+
+
+def test_tonemapped_output_strips_hdr_side_data(tmp_path):
+    command = _build_command(_hdr_analysis(width=3840, height=2160), tmp_path)
+    vf = _vf(command)
+
+    assert command[command.index("-colorspace:v") + 1] == "bt709"
+    assert vf is not None
+    assert "sidedata=delete:type=MASTERING_DISPLAY_METADATA" in vf
+    assert "sidedata=delete:type=CONTENT_LIGHT_LEVEL" in vf
+
+
+def test_sdr_output_does_not_strip_side_data(tmp_path):
+    command = _build_command(_video_analysis(width=1280, height=720), tmp_path)
+    vf = _vf(command)
+    assert vf is None or "sidedata=delete" not in vf
+
+
+def test_is_hdr_ignores_residual_metadata_when_transfer_is_sdr():
+    info = VideoStreamInfo(
+        input_index=0,
+        color_transfer="bt709",
+        side_data_list=[
+            {"side_data_type": "Mastering display metadata"},
+            {"side_data_type": "Content light level metadata"},
+        ],
+    )
+    assert info.is_hdr() is False
+
+
+def test_is_hdr_detects_untagged_hdr_via_side_data():
+    info = VideoStreamInfo(
+        input_index=0,
+        color_transfer=None,
+        side_data_list=[{"side_data_type": "Mastering display metadata"}],
+    )
+    assert info.is_hdr() is True
+
+
+def test_is_hdr_detects_pq_transfer():
+    assert VideoStreamInfo(input_index=0, color_transfer="smpte2084").is_hdr() is True
+    assert VideoStreamInfo(input_index=0, color_transfer="arib-std-b67").is_hdr() is True
+
+
+def test_gpu_decode_prefers_explicit_cuvid_decoder(tmp_path):
+    capabilities = make_capabilities(decoders={"h264", "hevc", "aac", "h264_cuvid"})
+    command = _build_command(
+        _video_analysis(width=1329, height=720),
+        tmp_path,
+        capabilities=capabilities,
+    )
+
+    assert "-hwaccel" in command
+    assert command[command.index("-hwaccel") + 1] == "cuda"
+    assert "-c:v" in command
+    assert command[command.index("-c:v") + 1] == "h264_cuvid"
+
+
+def test_gpu_decode_falls_back_to_hwaccel_without_cuvid(tmp_path):
+    command = _build_command(_video_analysis(width=1280, height=720), tmp_path)
+
+    assert command[command.index("-hwaccel") + 1] == "cuda"
+    assert "h264_cuvid" not in command
+
+
+def test_hwdownload_uses_nv12_for_8bit_frames(tmp_path):
+    # 8-bit video that still needs tonemapping (HDR flagged via transfer/side
+    # data) takes the hwdownload path; hwdownload cannot output yuv420p.
+    analysis = _video_analysis(
+        pix_fmt="yuv420p",
+        bits_per_raw_sample="8",
+        color_space="bt2020nc",
+        color_primaries="bt2020",
+        color_transfer="smpte2084",
+        width=1280,
+        height=720,
+    )
+    command = _build_command(analysis, tmp_path)
+    vf = _vf(command)
+
+    assert vf is not None
+    assert "hwdownload,format=nv12" in vf
+    assert "hwdownload,format=yuv420p" not in vf

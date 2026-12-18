@@ -21,8 +21,9 @@ original media files. The stack is designed for a trusted home LAN:
 
 - **Never expose port 9000 to the internet** (no port forwarding, no public
   reverse proxy without auth).
-- Prefer binding to a specific interface in `docker-compose.yml`, e.g.
-  `127.0.0.1:9000:9000` (localhost only) or `192.168.1.10:9000:9000`.
+- The default `docker-compose.yml` binds the dashboard to `127.0.0.1:9000`
+  (this host only). To reach it from another LAN device, widen it to one
+  interface, e.g. `192.168.1.10:9000:9000`, rather than `9000:9000`.
 - If you need remote access, put an authenticating reverse proxy (Caddy,
   nginx + basic auth, Authelia, Tailscale) in front.
 

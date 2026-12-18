@@ -26,10 +26,12 @@ docker compose build
 docker compose up
 ```
 
-- `orchestrator` exposes the dashboard/API on `http://localhost:9000`.
+- `orchestrator` exposes the dashboard/API on `http://localhost:9000`, bound to `127.0.0.1` only. To reach it from another device on your LAN, widen the binding as described under "Security & network exposure" in `docs/user/02_configuration.md`.
 - `folder-watcher` waits until the bind mounts exist, then streams file events to `/api/events`. If the API is unreachable it appends batches to the spool (`/tmp/folder-watcher-spool.jsonl`) and replays the file on the next start.
 - `gpu-ffmpeg` polls `/api/jobs/next`, fetches `/api/config` for the latest profiles/operational settings, emits telemetry via `/api/workers/telemetry`, and forwards structured logs to `/api/logs/ingest`.
 - `redis` holds the job stream, queue depth counter, and per-path dedupe keys.
+
+Every service has `restart: unless-stopped`, so the stack comes back after a crash or a Docker restart. On a Windows host, also register the GPU worker watchdog (`scripts/gpu_watchdog.ps1`, see "GPU worker watchdog" in `docs/user/02_configuration.md`): it recovers `gpu-ffmpeg` when Docker cannot start it again by itself.
 
 Stop the stack with `Ctrl+C` or `docker compose down`. Removing the `redis_data` volume resets queued jobs.
 
