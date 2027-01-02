@@ -2,7 +2,7 @@
 
 All endpoints live under the orchestrator base URL (default `http://localhost:9000`). The list below mirrors the actual routers and return shapes inside `services/orchestrator/app/routers`.
 
-Browser pages can call the API only from the orchestrator's own origin; other origins get `403` and no CORS headers are sent. Clients that send neither `Origin` nor `Sec-Fetch-Site` are unaffected. See "Security & network exposure" in `02_configuration.md`.
+Pages from other origins cannot read from or change anything through the API: no CORS headers are sent, and a request that the browser marks as coming from another origin gets `403`. Clients that send neither `Origin` nor `Sec-Fetch-Site` are unaffected. See "Security & network exposure" in `02_configuration.md`.
 
 ## Libraries
 
@@ -53,7 +53,7 @@ Events are processed in order. Non-media files are ignored; delete events immedi
 | Action | Method & Path | Notes |
 | --- | --- | --- |
 | List jobs | `GET /api/jobs` | Array of queued/active jobs (newest first) including `elapsed_seconds` and pipeline info. |
-| Claim job | `GET /api/jobs/next?worker_id=worker-1` | Returns a payload with job data and `delivery_id`. Responds `204` when nothing is available or `409` if the queue is paused. |
+| Claim job | `GET /api/jobs/next?worker_id=worker-1` | Returns a payload with job data and `delivery_id`. Responds `204` when nothing is available or `409` if the queue is paused. Meant for workers: a browser (`User-Agent: Mozilla/...`) gets `403` unless it sends `Origin` or `Sec-Fetch-Site` showing the orchestrator's own origin. |
 | Update status | `POST /api/jobs/{id}/status` | Body includes `status` (`running`, `completed`, `failed`), optional `progress`, `message`, `return_code`, `logs`, the effective `pipeline`, and an optional `compliance` verdict (`{ "compliant": bool, "issues": [...], "video": {...} }`). Failed convert jobs trigger automatic retries unless the classification is non-retryable; `verify` jobs never alter entry status and never retry. |
 | Acknowledge delivery | `POST /api/jobs/{id}/ack` | Body `{ "delivery_id": "..." }`. Required after a worker finishes handling a job. |
 | Clear processed | `POST /api/jobs/clear` | Removes `completed`/`failed` jobs from Redis. |

@@ -1007,3 +1007,33 @@ def test_refusal_is_logged(test_app):
     entries = client.get("/api/logs", params={"logger": "orchestrator.security"}).json()
     assert "other.example" in str(entries)
     assert "/api/queue/pause" in str(entries)
+
+
+BROWSER = "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0"
+
+
+def test_browser_without_origin_headers_cannot_claim_a_job(test_app, monkeypatch):
+    # Over plain HTTP an <img> or a followed link carries neither header.
+    client, _main = test_app
+    reached = _spy_on_handlers(monkeypatch)
+    for path in ("/api/jobs/next", "/api/jobs/next/", "/api/jobs/%6Eext"):
+        response = client.get(path, headers={"User-Agent": BROWSER})
+        assert response.status_code == 403, path
+    assert reached == []
+
+
+@pytest.mark.parametrize(
+    "path, headers",
+    [
+        ("/api/jobs/next", {"User-Agent": "python-httpx/0.28"}),
+        ("/api/jobs/next", {"User-Agent": "curl/8.0"}),
+        ("/api/jobs/next", {"User-Agent": BROWSER, "Sec-Fetch-Site": "same-origin"}),
+        ("/api/jobs/next", {"User-Agent": BROWSER, "Origin": "http://testserver"}),
+        ("/api/config", {"User-Agent": BROWSER}),
+    ],
+)
+def test_claim_rule_lets_workers_and_other_reads_pass(test_app, monkeypatch, path, headers):
+    client, _main = test_app
+    reached = _spy_on_handlers(monkeypatch)
+    assert client.get(path, headers=headers).status_code != 403
+    assert reached == [("GET", path)]

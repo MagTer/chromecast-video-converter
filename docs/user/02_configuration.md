@@ -129,9 +129,12 @@ consequences you should understand before deploying:
   works under any host name or address it is opened with. A request that a
   browser marks, by its `Origin` or `Sec-Fetch-Site` header, as coming from
   another origin gets `403`: everything under `/api/`, the `/ws` WebSocket and
-  every other write. No CORS headers are sent. Clients that are not browsers
-  (worker, watcher, scripts, curl) send neither header and are unaffected. This
-  is not authentication.
+  every other write. No CORS headers are sent. `GET /api/jobs/next`, which
+  claims a job, also refuses a browser that sends neither header. Clients that
+  are not browsers (worker, watcher, scripts, curl) are unaffected.
+- **This does not make the API private.** Any host name or address is accepted:
+  the orchestrator keeps no list of its own names, and compares with the name
+  the browser used. It is not authentication; limit who can reach the port.
 - **Behind a reverse proxy, keep the `Host` header** (nginx:
   `proxy_set_header Host $http_host;`). Browsers send `Sec-Fetch-Site` only to
   HTTPS and localhost addresses, and not on every WebSocket handshake; without
