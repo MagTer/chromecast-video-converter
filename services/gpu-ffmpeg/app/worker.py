@@ -614,7 +614,7 @@ def probe_file(filepath: str | Path) -> dict:
     attempts = 3
     for attempt in range(1, attempts + 1):
         try:
-            result = subprocess.run(  # noqa: S603 - no shell, path exists
+            result = subprocess.run(  # noqa: S603 - no shell, callers check path
                 command,
                 check=True,
                 capture_output=True,
