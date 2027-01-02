@@ -14,7 +14,7 @@ LOGGER = logging.getLogger("orchestrator.security")
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
-# The one GET that changes state: it claims a job for a worker.
+# This GET claims a job for a worker, so it needs more than the other reads.
 _CLAIM_PATHS = {"/api/jobs/next", "/api/jobs/next/"}
 
 
@@ -52,11 +52,12 @@ def _anonymous_browser_claim(path: str, headers: Headers) -> bool:
 
     Over plain HTTP, <img> and followed links send neither Origin nor
     Sec-Fetch-Site, which would pass for a worker. They do send a browser
-    User-Agent, which a page cannot change on such requests.
+    User-Agent, which a page cannot change on such requests. Every browser
+    engine's names Gecko; PowerShell's starts "Mozilla/" too but does not.
     """
     return (
         path in _CLAIM_PATHS
-        and headers.get("user-agent", "").startswith("Mozilla/")
+        and "Gecko" in headers.get("user-agent", "")
         and "origin" not in headers
         and "sec-fetch-site" not in headers
     )

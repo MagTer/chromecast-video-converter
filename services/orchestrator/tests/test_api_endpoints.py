@@ -1009,7 +1009,12 @@ def test_refusal_is_logged(test_app):
     assert "/api/queue/pause" in str(entries)
 
 
-BROWSER = "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0"
+BROWSER = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 "
+    "Safari/537.36"
+)
+# PowerShell calls itself Mozilla too, without naming Gecko.
+POWERSHELL = "Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) WindowsPowerShell/5.1.19041.1"
 
 
 def test_browser_without_origin_headers_cannot_claim_a_job(test_app, monkeypatch):
@@ -1027,6 +1032,7 @@ def test_browser_without_origin_headers_cannot_claim_a_job(test_app, monkeypatch
     [
         ("/api/jobs/next", {"User-Agent": "python-httpx/0.28"}),
         ("/api/jobs/next", {"User-Agent": "curl/8.0"}),
+        ("/api/jobs/next", {"User-Agent": POWERSHELL}),
         ("/api/jobs/next", {"User-Agent": BROWSER, "Sec-Fetch-Site": "same-origin"}),
         ("/api/jobs/next", {"User-Agent": BROWSER, "Origin": "http://testserver"}),
         ("/api/config", {"User-Agent": BROWSER}),
