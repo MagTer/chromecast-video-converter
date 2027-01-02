@@ -2,6 +2,8 @@
 
 All endpoints live under the orchestrator base URL (default `http://localhost:9000`). The list below mirrors the actual routers and return shapes inside `services/orchestrator/app/routers`.
 
+Browser pages can call the API only from the orchestrator's own origin; other origins get `403` and no CORS headers are sent. Clients that send neither `Origin` nor `Sec-Fetch-Site` are unaffected. See "Security & network exposure" in `02_configuration.md`.
+
 ## Libraries
 
 | Action | Method & Path | Notes |

@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import importlib
 import os
+import re
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 from app.library_entries import LibraryStatus
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from redis.exceptions import ConnectionError
+from starlette.websockets import WebSocketDisconnect
 
 
 def _build_test_app(tmp_path: Path, monkeypatch, fake_redis):
@@ -871,3 +874,136 @@ def test_worker_metrics_report_stale_telemetry(test_app):
         assert stale["telemetry"][0]["age_seconds"] >= 600
     finally:
         WORKER_TELEMETRY.clear()
+
+
+# The API answers browser pages from its own origin only (app/middleware.py).
+UNSAFE = {"POST", "PUT", "PATCH", "DELETE"}
+# TestClient sends "Host: testserver".
+OTHER_ORIGINS = [
+    {"Origin": "http://other.example"},
+    {"Origin": "http://testserver:8080"},
+    {"Origin": "null"},
+    {"Sec-Fetch-Site": "cross-site"},
+    {"Sec-Fetch-Site": "same-site"},
+    {"Origin": "null", "Sec-Fetch-Site": "same-origin"},
+]
+OWN_ORIGINS = [
+    {},
+    {"Origin": "http://testserver"},
+    {"Origin": "http://testserver:80"},
+    {"Origin": "https://testserver"},
+    {"Origin": "http://192.168.1.10:9000", "Host": "192.168.1.10:9000"},
+    {"Origin": "http://[fd00::1]:9000", "Host": "[fd00::1]:9000"},
+    {"Origin": "https://nas.example", "Host": "NAS.example:443"},
+    {"Sec-Fetch-Site": "same-origin"},
+    {"Sec-Fetch-Site": "none"},
+    # A proxy that rewrites Host: the browser's own statement decides.
+    {"Origin": "https://nas.example", "Sec-Fetch-Site": "same-origin"},
+]
+
+
+def _routes(app, methods):
+    """Every (method, path) in the schema, so a new router is covered unasked."""
+    return [
+        (method.upper(), re.sub(r"{[^}]+}", "1", path))
+        for path, operations in app.openapi()["paths"].items()
+        for method in operations
+        if method.upper() in methods
+    ]
+
+
+def _spy_on_handlers(monkeypatch):
+    """Record every request that gets as far as a route's handler."""
+    reached = []
+    inner = APIRoute.handle
+
+    async def spy(route, scope, receive, send):
+        reached.append((scope["method"], scope["path"]))
+        await inner(route, scope, receive, send)
+
+    monkeypatch.setattr(APIRoute, "handle", spy)
+    return reached
+
+
+@pytest.mark.parametrize("headers", OTHER_ORIGINS)
+def test_other_origin_changes_nothing(test_app, monkeypatch, headers):
+    client, main = test_app
+    routes = _routes(main.app, UNSAFE)
+    assert {method for method, _ in routes} == UNSAFE
+    reached = _spy_on_handlers(monkeypatch)
+
+    statuses = {
+        (method, path): client.request(method, path, headers=headers).status_code
+        for method, path in routes
+    }
+
+    assert statuses == dict.fromkeys(routes, 403)
+    assert reached == []
+
+
+@pytest.mark.parametrize("headers", OTHER_ORIGINS)
+def test_other_origin_reads_nothing_under_api(test_app, monkeypatch, headers):
+    client, main = test_app
+    routes = [r for r in _routes(main.app, {"GET"}) if r[1].startswith("/api/")]
+    # Includes GET /api/jobs/next, which claims a job.
+    assert ("GET", "/api/jobs/next") in routes
+    reached = _spy_on_handlers(monkeypatch)
+
+    for method, path in routes:
+        response = client.request(method, path, headers=headers)
+        assert response.status_code == 403, path
+        assert "access-control-allow-origin" not in response.headers
+        assert response.headers["X-Request-ID"]
+    assert reached == []
+
+
+def test_other_origin_preflight_allows_nothing(test_app):
+    client, _main = test_app
+    response = client.options(
+        "/api/queue/pause",
+        headers={"Origin": "http://other.example", "Access-Control-Request-Method": "POST"},
+    )
+    assert response.status_code == 403
+    assert not [name for name in response.headers if name.startswith("access-control-")]
+
+
+def test_page_and_static_files_open_from_a_link_elsewhere(test_app):
+    client, _main = test_app
+    headers = {"Sec-Fetch-Site": "cross-site"}
+    assert client.get("/", headers=headers).status_code == 200
+    assert client.get("/static/js/app.js", headers=headers).status_code == 200
+
+
+@pytest.mark.parametrize("headers", OWN_ORIGINS)
+def test_own_origin_and_non_browsers_pass(test_app, monkeypatch, headers):
+    client, main = test_app
+    routes = _routes(main.app, UNSAFE | {"GET"})
+    reached = _spy_on_handlers(monkeypatch)
+
+    for method, path in routes:
+        assert client.request(method, path, headers=headers).status_code != 403, path
+    assert len(reached) == len(routes)
+
+
+@pytest.mark.parametrize("headers", OTHER_ORIGINS)
+def test_other_origin_websocket_is_refused(test_app, headers):
+    client, _main = test_app
+    with pytest.raises(WebSocketDisconnect) as refused:
+        with client.websocket_connect("/ws", headers=headers):
+            pass
+    assert refused.value.code == 1008
+
+
+@pytest.mark.parametrize("headers", [{}, {"Origin": "http://testserver"}])
+def test_own_origin_websocket_connects(test_app, headers):
+    client, _main = test_app
+    with client.websocket_connect("/ws", headers=headers) as websocket:
+        websocket.send_text("ping")
+
+
+def test_refusal_is_logged(test_app):
+    client, _main = test_app
+    client.post("/api/queue/pause", headers={"Origin": "http://other.example"})
+    entries = client.get("/api/logs", params={"logger": "orchestrator.security"}).json()
+    assert "other.example" in str(entries)
+    assert "/api/queue/pause" in str(entries)

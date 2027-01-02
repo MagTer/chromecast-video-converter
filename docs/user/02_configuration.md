@@ -125,10 +125,18 @@ consequences you should understand before deploying:
   `POST /api/library/entries/delete-all-originals` deletes source media files;
   `POST /api/config/reset` wipes the configuration. Neither requires a body,
   a token, or a confirmation.
-- **CSRF applies.** Because the endpoints accept requests without custom
-  headers, any web page open in a browser on your LAN could submit a form
-  against `http://<host>:9000/...`. Do not browse the dashboard host as if
-  the API were private.
+- **Browsers are limited to the orchestrator's own origin.** The dashboard
+  works under any host name or address it is opened with. A request that a
+  browser marks, by its `Origin` or `Sec-Fetch-Site` header, as coming from
+  another origin gets `403`: everything under `/api/`, the `/ws` WebSocket and
+  every other write. No CORS headers are sent. Clients that are not browsers
+  (worker, watcher, scripts, curl) send neither header and are unaffected. This
+  is not authentication.
+- **Behind a reverse proxy, keep the `Host` header** (nginx:
+  `proxy_set_header Host $http_host;`). Browsers send `Sec-Fetch-Site` only to
+  HTTPS and localhost addresses, and not on every WebSocket handshake; without
+  it `Origin` is compared with `Host`.
+  Refusals are logged with both values under the category `security`.
 
 ### Hardening checklist
 

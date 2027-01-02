@@ -1,10 +1,85 @@
+import logging
 import uuid
+from urllib.parse import urlsplit
 
+from starlette.datastructures import Headers
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .context import set_request_id
+
+LOGGER = logging.getLogger("orchestrator.security")
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin_matches_host(origin: str, host: str) -> bool:
+    try:
+        source, target = urlsplit(origin), urlsplit(f"//{host}")
+        default = _DEFAULT_PORTS.get(source.scheme)
+        if default is None or not source.hostname:
+            return False
+        return (source.hostname, source.port or default) == (
+            target.hostname,
+            target.port or default,
+        )
+    except ValueError:  # unparsable port or IPv6 literal
+        return False
+
+
+def _from_other_origin(headers: Headers) -> bool:
+    """True when a browser says the request comes from another origin.
+
+    Clients that are not browsers send neither header. Sec-Fetch-Site wins over
+    the Host comparison because a proxy may rewrite Host; a page cannot set it.
+    """
+    origin = headers.get("origin")
+    if origin == "null":
+        return True
+    fetch_site = headers.get("sec-fetch-site")
+    if fetch_site is not None:
+        return fetch_site not in {"same-origin", "none"}
+    return origin is not None and not _origin_matches_host(origin, headers.get("host", ""))
+
+
+class SameOriginMiddleware:
+    """Refuse other origins before any handler runs.
+
+    Pure ASGI, so that it covers WebSocket handshakes too. The dashboard page and
+    its static files stay readable, so a link to the dashboard keeps working.
+    Everything under /api/ is refused whatever the method: GET /api/jobs/next
+    claims a job.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+        method = scope.get("method", "WEBSOCKET")
+        path = scope["path"]
+        page_read = method in {"GET", "HEAD"} and not path.startswith("/api/")
+        headers = Headers(scope=scope)
+        if page_read or not _from_other_origin(headers):
+            await self.app(scope, receive, send)
+            return
+        LOGGER.warning(
+            "Refused %s %r from another origin (Origin=%r, Sec-Fetch-Site=%r, Host=%r)",
+            method,
+            path[:200],
+            headers.get("origin", "")[:200],
+            headers.get("sec-fetch-site", "")[:50],
+            headers.get("host", "")[:200],
+        )
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        response = JSONResponse({"detail": "Request from another origin"}, status_code=403)
+        await response(scope, receive, send)
 
 
 class RequestIdMiddleware(BaseHTTPMiddleware):
