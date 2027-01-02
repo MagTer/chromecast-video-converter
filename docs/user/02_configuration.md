@@ -125,10 +125,29 @@ consequences you should understand before deploying:
   `POST /api/library/entries/delete-all-originals` deletes source media files;
   `POST /api/config/reset` wipes the configuration. Neither requires a body,
   a token, or a confirmation.
-- **CSRF applies.** Because the endpoints accept requests without custom
-  headers, any web page open in a browser on your LAN could submit a form
-  against `http://<host>:9000/...`. Do not browse the dashboard host as if
-  the API were private.
+- **Browsers are limited to the orchestrator's own origin.** The dashboard
+  works under any host name or address it is opened with. A request that a
+  browser marks, by its `Origin` or `Sec-Fetch-Site` header, as coming from
+  another origin gets `403`: everything under `/api/`, the `/ws` WebSocket and
+  every other write. No CORS headers are sent. `GET /api/jobs/next`, which
+  claims a job, also refuses a browser that does not show the orchestrator's own
+  origin, a typed address included. Clients that
+  are not browsers (worker, watcher, scripts, curl) are unaffected.
+- **Another origin cannot embed the dashboard.** Every response carries
+  `Content-Security-Policy: frame-ancestors 'self'` and
+  `X-Frame-Options: SAMEORIGIN`, so a page in another site cannot show it in a
+  frame.
+- **This does not make the API private.** Any host name or address is accepted:
+  the orchestrator keeps no list of its own names, and compares with the name
+  the browser used. It is not authentication; limit who can reach the port.
+- **Behind a reverse proxy, keep the `Host` header** (nginx:
+  `proxy_set_header Host $http_host;`). Browsers send `Sec-Fetch-Site` only to
+  HTTPS and localhost addresses, and not on every WebSocket handshake; without
+  it `Origin` is compared with `Host`.
+  Refusals are logged with both values under the category `security`.
+  A `Host` without a port takes the default port of `Origin`'s scheme, so
+  `https://name` matches an orchestrator published as plain HTTP on port 80 of
+  that name. The default port 9000 is not affected.
 
 ### Hardening checklist
 

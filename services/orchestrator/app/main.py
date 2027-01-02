@@ -5,7 +5,6 @@ import logging
 from typing import Dict
 
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from . import config as config_module
@@ -148,14 +147,10 @@ def seed_profiles_and_libraries(snapshot: config_module.ConfigSnapshot) -> None:
         )
 
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["*"],
-)
-from .middleware import RequestIdMiddleware  # noqa: E402
+from .middleware import RequestIdMiddleware, SameOriginMiddleware  # noqa: E402
 
+# The last one added runs first: a refused HTTP request still gets a request id.
+app.add_middleware(SameOriginMiddleware)
 app.add_middleware(RequestIdMiddleware)
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
