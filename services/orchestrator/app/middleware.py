@@ -2,11 +2,11 @@ import logging
 import uuid
 from urllib.parse import urlsplit
 
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .context import set_request_id
 
@@ -65,6 +65,24 @@ def _anonymous_browser_claim(path: str, headers: Headers) -> bool:
     return "origin" not in headers
 
 
+def _refusing_frames(send: Send) -> Send:
+    """Let no page from another origin frame a response.
+
+    A click in a framed dashboard is sent by the dashboard itself, so the origin
+    check cannot tell it apart. Only frame-ancestors is set: other CSP
+    directives could block the dashboard's own scripts and styles.
+    """
+
+    async def send_with_headers(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            headers = MutableHeaders(scope=message)
+            headers["Content-Security-Policy"] = "frame-ancestors 'self'"
+            headers["X-Frame-Options"] = "SAMEORIGIN"
+        await send(message)
+
+    return send_with_headers
+
+
 class SameOriginMiddleware:
     """Refuse other origins before any handler runs.
 
@@ -82,6 +100,8 @@ class SameOriginMiddleware:
         if scope["type"] not in {"http", "websocket"}:
             await self.app(scope, receive, send)
             return
+        if scope["type"] == "http":
+            send = _refusing_frames(send)
         method = scope.get("method", "WEBSOCKET")
         path = scope["path"]
         page_read = method in {"GET", "HEAD"} and not path.startswith("/api/")

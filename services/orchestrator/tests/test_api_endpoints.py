@@ -1046,3 +1046,24 @@ def test_claim_rule_lets_workers_and_other_reads_pass(test_app, monkeypatch, pat
     reached = _spy_on_handlers(monkeypatch)
     assert client.get(path, headers=headers).status_code != 403
     assert reached == [("GET", path)]
+
+
+@pytest.mark.parametrize(
+    "method, path, headers",
+    [
+        ("GET", "/", {}),
+        ("GET", "/", {"Sec-Fetch-Site": "cross-site"}),
+        ("HEAD", "/static/js/app.js", {}),
+        ("GET", "/static/css/app.css", {}),
+        ("GET", "/docs", {}),
+        ("GET", "/api/healthz", {}),
+        ("GET", "/missing", {}),
+        ("POST", "/api/queue/pause", {"Origin": "http://other.example"}),
+    ],
+)
+def test_no_other_origin_may_frame_a_response(test_app, method, path, headers):
+    client, _main = test_app
+    response = client.request(method, path, headers=headers)
+    # No further CSP directive: one could block the dashboard's scripts or styles.
+    assert response.headers.get_list("content-security-policy") == ["frame-ancestors 'self'"]
+    assert response.headers.get_list("x-frame-options") == ["SAMEORIGIN"]
