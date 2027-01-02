@@ -1017,12 +1017,15 @@ BROWSER = (
 POWERSHELL = "Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) WindowsPowerShell/5.1.19041.1"
 
 
-def test_browser_without_origin_headers_cannot_claim_a_job(test_app, monkeypatch):
-    # Over plain HTTP an <img> or a followed link carries neither header.
+@pytest.mark.parametrize("stated", [{}, {"Sec-Fetch-Site": "none"}])
+def test_browser_without_own_origin_cannot_claim_a_job(test_app, monkeypatch, stated):
+    # Over plain HTTP an <img> or a followed link carries neither header; "none"
+    # is a typed address or a link from outside the browser.
     client, _main = test_app
     reached = _spy_on_handlers(monkeypatch)
-    for path in ("/api/jobs/next", "/api/jobs/next/", "/api/jobs/%6Eext"):
-        response = client.get(path, headers={"User-Agent": BROWSER})
+    # %0A: the route's pattern also matches with one trailing newline.
+    for path in ("/api/jobs/next", "/api/jobs/next/", "/api/jobs/%6Eext", "/api/jobs/next%0A"):
+        response = client.get(path, headers={"User-Agent": BROWSER, **stated})
         assert response.status_code == 403, path
     assert reached == []
 

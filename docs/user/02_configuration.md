@@ -130,7 +130,8 @@ consequences you should understand before deploying:
   browser marks, by its `Origin` or `Sec-Fetch-Site` header, as coming from
   another origin gets `403`: everything under `/api/`, the `/ws` WebSocket and
   every other write. No CORS headers are sent. `GET /api/jobs/next`, which
-  claims a job, also refuses a browser that sends neither header. Clients that
+  claims a job, also refuses a browser that does not show the orchestrator's own
+  origin, a typed address included. Clients that
   are not browsers (worker, watcher, scripts, curl) are unaffected.
 - **This does not make the API private.** Any host name or address is accepted:
   the orchestrator keeps no list of its own names, and compares with the name

@@ -149,7 +149,7 @@ def seed_profiles_and_libraries(snapshot: config_module.ConfigSnapshot) -> None:
 
 from .middleware import RequestIdMiddleware, SameOriginMiddleware  # noqa: E402
 
-# The last one added runs first: a refusal still gets a request id.
+# The last one added runs first: a refused HTTP request still gets a request id.
 app.add_middleware(SameOriginMiddleware)
 app.add_middleware(RequestIdMiddleware)
 

@@ -15,7 +15,7 @@ LOGGER = logging.getLogger("orchestrator.security")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 # This GET claims a job for a worker, so it needs more than the other reads.
-_CLAIM_PATHS = {"/api/jobs/next", "/api/jobs/next/"}
+_CLAIM_PATH = "/api/jobs/next"
 
 
 def _origin_matches_host(origin: str, host: str) -> bool:
@@ -48,19 +48,21 @@ def _from_other_origin(headers: Headers) -> bool:
 
 
 def _anonymous_browser_claim(path: str, headers: Headers) -> bool:
-    """A browser claiming a job without saying where from.
+    """A browser claiming a job without showing that the dashboard's origin asks.
 
     Over plain HTTP, <img> and followed links send neither Origin nor
     Sec-Fetch-Site, which would pass for a worker. They do send a browser
     User-Agent, which a page cannot change on such requests. Every browser
     engine's names Gecko; PowerShell's starts "Mozilla/" too but does not.
     """
-    return (
-        path in _CLAIM_PATHS
-        and "Gecko" in headers.get("user-agent", "")
-        and "origin" not in headers
-        and "sec-fetch-site" not in headers
-    )
+    # Trailing "/" is redirected to the route, and the route's pattern also
+    # matches with a trailing newline.
+    if path.rstrip("/\n") != _CLAIM_PATH or "Gecko" not in headers.get("user-agent", ""):
+        return False
+    fetch_site = headers.get("sec-fetch-site")
+    if fetch_site is not None:
+        return fetch_site != "same-origin"
+    return "origin" not in headers
 
 
 class SameOriginMiddleware:
