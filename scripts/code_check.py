@@ -42,7 +42,9 @@ def run_python_tool(tool_name, args, cwd=None, env=None, description=None):
         if env:
             run_env.update(env)
 
-        result = subprocess.run(command, cwd=cwd, env=run_env, check=False)
+        result = subprocess.run(  # noqa: S603 - no shell, argv is from this file
+            command, cwd=cwd, env=run_env, check=False
+        )
         if result.returncode != 0:
             print(f"{RED}>>> FAILED: {' '.join(command)} (Exit code: {result.returncode}){RESET}")
         else:

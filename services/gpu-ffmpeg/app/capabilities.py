@@ -77,7 +77,7 @@ class FfmpegCapabilities:
     def _run(self, arguments: list[str]) -> str:
         command = [self._executable, "-hide_banner", "-loglevel", "quiet"] + arguments
         try:
-            result = subprocess.run(
+            result = subprocess.run(  # noqa: S603 - no shell, argv is constants
                 command,
                 check=True,
                 capture_output=True,

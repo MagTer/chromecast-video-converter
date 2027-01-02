@@ -23,7 +23,9 @@ POLLING_INTERVAL = float(os.environ.get("POLLING_INTERVAL", "2.0"))
 EVENT_BUFFER_SECONDS = int(os.environ.get("EVENT_BUFFER_SECONDS", "1"))
 EVENT_RETRY_ATTEMPTS = int(os.environ.get("EVENT_RETRY_ATTEMPTS", "5"))
 EVENT_RETRY_BACKOFF_SECONDS = int(os.environ.get("EVENT_RETRY_BACKOFF_SECONDS", "2"))
-EVENT_SPOOL_FILE = Path(os.environ.get("EVENT_SPOOL_FILE", "/tmp/folder-watcher-spool.jsonl"))
+EVENT_SPOOL_FILE = Path(
+    os.environ.get("EVENT_SPOOL_FILE", "/tmp/folder-watcher-spool.jsonl")  # noqa: S108 - own /tmp
+)
 EVENT_SPOOL_MAX_BYTES = int(os.environ.get("EVENT_SPOOL_MAX_BYTES", "10485760"))
 
 
