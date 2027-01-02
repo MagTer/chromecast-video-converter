@@ -256,7 +256,7 @@ def _sanitize_profiles(raw: dict) -> dict:  # noqa: C901
                 continue
             try:
                 maxrate_int = _bitrate_to_int(str(maxrate))
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001, S112 - QualityConfig rejects it later
                 continue
 
             if bitrate is None:

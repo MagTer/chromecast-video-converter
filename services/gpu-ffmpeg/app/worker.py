@@ -361,7 +361,7 @@ def _probe_gpu_devices() -> tuple[list[str], list[str], bool]:
     errors: list[str] = []
     try:
         result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],  # noqa: S607 image PATH
             check=True,
             capture_output=True,
             text=True,
@@ -402,7 +402,7 @@ def _probe_ffmpeg_support() -> tuple[dict[str, Any], list[str]]:
     }
     try:
         result = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "quiet", "-hwaccels"],
+            ["ffmpeg", "-hide_banner", "-loglevel", "quiet", "-hwaccels"],  # noqa: S607 image PATH
             check=True,
             capture_output=True,
             text=True,
@@ -414,7 +414,7 @@ def _probe_ffmpeg_support() -> tuple[dict[str, Any], list[str]]:
 
     try:
         result = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "quiet", "-encoders"],
+            ["ffmpeg", "-hide_banner", "-loglevel", "quiet", "-encoders"],  # noqa: S607 image PATH
             check=True,
             capture_output=True,
             text=True,
@@ -426,7 +426,7 @@ def _probe_ffmpeg_support() -> tuple[dict[str, Any], list[str]]:
 
     try:
         result = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "quiet", "-filters"],
+            ["ffmpeg", "-hide_banner", "-loglevel", "quiet", "-filters"],  # noqa: S607 image PATH
             check=True,
             capture_output=True,
             text=True,
@@ -614,7 +614,7 @@ def probe_file(filepath: str | Path) -> dict:
     attempts = 3
     for attempt in range(1, attempts + 1):
         try:
-            result = subprocess.run(
+            result = subprocess.run(  # noqa: S603 - no shell, path exists
                 command,
                 check=True,
                 capture_output=True,
@@ -784,7 +784,7 @@ async def run_conversion(
     start = loop.time()
     last_output = start
 
-    assert process.stdout is not None
+    assert process.stdout is not None  # noqa: S101 - narrows for mypy, checks no input
     while True:
         try:
             line = await asyncio.wait_for(process.stdout.readline(), timeout=1.0)

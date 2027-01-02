@@ -48,7 +48,13 @@ testpaths = [
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "C"]
+select = ["E", "F", "W", "I", "C", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+# S101: a pytest test states its checks with assert, and no image copies a test
+# file (each Dockerfile copies app/ and what runs it).
+"services/*/tests/test_*.py" = ["S101"]
+"services/gpu-ffmpeg/test_worker.py" = ["S101"]
 
 [tool.black]
 line-length = 100

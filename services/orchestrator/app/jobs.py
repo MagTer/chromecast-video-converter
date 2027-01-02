@@ -155,7 +155,7 @@ class JobManager:
         """
         await self.initialize()
         redis_client = self._redis
-        assert redis_client is not None
+        assert redis_client is not None  # noqa: S101 - narrows for mypy, checks no input
         canonical = self._canonical_path(path)
         job_id = await redis_client.get(self._path_key(canonical))
         if not job_id:
@@ -170,7 +170,7 @@ class JobManager:
             if self._redis is None:
                 self._redis = redis.from_url(self._redis_url, decode_responses=True)
             try:
-                assert self._redis is not None
+                assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
                 await self._redis.xgroup_create(self._stream, self._group, id="0-0", mkstream=True)
             except redis.ResponseError as exc:
                 if "BUSYGROUP" not in str(exc):
@@ -186,7 +186,7 @@ class JobManager:
         if not job_id:
             return None
         redis_client = self._redis
-        assert redis_client is not None
+        assert redis_client is not None  # noqa: S101 - narrows for mypy, checks no input
         job_key = self._job_key(job_id)
         for _ in range(self._JOB_FETCH_RETRIES):
             data = await redis_client.hgetall(job_key)
@@ -197,7 +197,7 @@ class JobManager:
 
     async def _set_nx(self, key: str, value: str) -> bool:
         redis_client = self._redis
-        assert redis_client is not None
+        assert redis_client is not None  # noqa: S101 - narrows for mypy, checks no input
         try:
             return bool(await redis_client.set(key, value, nx=True))
         except TypeError:
@@ -211,7 +211,7 @@ class JobManager:
 
     async def _reserve_path_for_job(self, path: str, job_id: str, *, force: bool) -> Optional[Job]:
         redis_client = self._redis
-        assert redis_client is not None
+        assert redis_client is not None  # noqa: S101 - narrows for mypy, checks no input
         path_key = self._path_key(path)
         if force:
             await redis_client.set(path_key, job_id)
@@ -273,7 +273,7 @@ class JobManager:
 
     async def _acquire_stalled(self, consumer: str) -> tuple[Optional[str], Optional[Job]]:
         redis_client = self._redis
-        assert redis_client is not None
+        assert redis_client is not None  # noqa: S101 - narrows for mypy, checks no input
         messages: list = []
         try:
             response = await redis_client.xautoclaim(
@@ -362,7 +362,7 @@ class JobManager:
     ) -> Job:
         await self.initialize()
         redis_client = self._redis
-        assert redis_client is not None
+        assert redis_client is not None  # noqa: S101 - narrows for mypy, checks no input
 
         # Offload blocking validation/resolution
         def _validate_and_resolve():
@@ -435,7 +435,7 @@ class JobManager:
         verify job for the path is already pending (unless force=True)."""
         await self.initialize()
         redis_client = self._redis
-        assert redis_client is not None
+        assert redis_client is not None  # noqa: S101 - narrows for mypy, checks no input
         path = self._canonical_path(path)
 
         verify_key = self._verify_key(path)
@@ -466,7 +466,7 @@ class JobManager:
 
     async def release_verify_reservation(self, path: str) -> None:
         await self.initialize()
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         try:
             await self._redis.delete(self._verify_key(self._canonical_path(path)))
         except redis.RedisError:  # pragma: no cover - the TTL cleans up eventually
@@ -475,7 +475,7 @@ class JobManager:
     async def add_delete_job(self, path: str) -> Job:
         await self.initialize()
         redis_client = self._redis
-        assert redis_client is not None
+        assert redis_client is not None  # noqa: S101 - narrows for mypy, checks no input
         path = self._canonical_path(path)
         # No extension check or converted check for delete jobs; we want to delete what's asked.
 
@@ -501,7 +501,7 @@ class JobManager:
     STALE_RUNNING_TIMEOUT = 300  # seconds
 
     async def _pending_message_map(self) -> dict[str, str]:
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         pending_map: dict[str, str] = {}
         message_ids: list[str] = []
         if hasattr(self._redis, "xpending_range"):
@@ -532,7 +532,7 @@ class JobManager:
         return pending_map
 
     async def _pending_message_ids_from_xpending(self) -> list[str]:
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         try:
             entries = await self._redis.xpending(self._stream, self._group, "-", "+", 1000)  # type: ignore
         except Exception:
@@ -546,12 +546,12 @@ class JobManager:
     async def _ack_pending_message(self, message_id: Optional[str]) -> None:
         if not message_id:
             return
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         await self._redis.xack(self._stream, self._group, message_id)
         await self._redis.xdel(self._stream, message_id)
 
     async def _stream_messages_by_job(self, batch_size: int = 500) -> dict[str, list[str]]:
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         mapping: dict[str, list[str]] = {}
         if not hasattr(self._redis, "xrange"):
             return mapping
@@ -577,7 +577,7 @@ class JobManager:
         return mapping
 
     async def _purge_stream_messages(self, running_job_ids: set[str]) -> tuple[int, int]:
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         stream_deleted = 0
         pending_ack = 0
         start = "-"
@@ -614,7 +614,7 @@ class JobManager:
         return stream_deleted, pending_ack
 
     async def _purge_ghost_pel_entries(self) -> int:
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         pending_ack = 0
         if hasattr(self._redis, "xpending_range"):
             try:
@@ -633,7 +633,7 @@ class JobManager:
 
     async def purge_inactive_jobs(self) -> dict[str, int]:
         await self.initialize()
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
 
         # 1. Identify running jobs and clean up inactive job metadata
         all_job_ids = await self._redis.zrange(self._job_index, 0, -1)
@@ -688,13 +688,13 @@ class JobManager:
             job.progress = 0
             job.message = "Worker unavailable; job marked failed"
             job.updated_at = datetime.now(timezone.utc)
-            assert self._redis is not None
+            assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
             await self._redis.hset(self._job_key(job_id), mapping=self._encode_job(job))  # type: ignore
             await self._redis.zadd(self._job_index, {job.id: job.updated_at.timestamp()})
             self._logger.warning("Marked job %s as failed after missing worker", job_id[:8])
 
     async def _cleanup_stale_jobs(self, limit: int = 200) -> None:
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         job_ids = await self._redis.zrange(self._job_index, 0, limit - 1)
         pending_map = await self._pending_message_map()
         for job_id in job_ids:
@@ -707,7 +707,7 @@ class JobManager:
 
     async def list_jobs(self, limit: int = 200) -> List[Job]:
         await self.initialize()
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         await self._cleanup_stale_jobs(limit=limit)
         job_ids = await self._redis.zrevrange(self._job_index, 0, limit - 1)
         jobs: List[Job] = []
@@ -721,7 +721,7 @@ class JobManager:
 
     async def check_dead_workers(self, active_workers: Dict[str, Any]) -> int:
         await self.initialize()
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         jobs = await self.list_jobs(limit=1000)
         pending_map = await self._pending_message_map()
         failed_count = 0
@@ -769,14 +769,14 @@ class JobManager:
 
     async def acquire_next(self, consumer: str) -> Optional[tuple[str, Job]]:
         await self.initialize()
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         paused_state = await self.queue_state()
         if paused_state["paused"]:
             return None
 
         pending_id, pending_job = await self._acquire_stalled(consumer)
         if pending_job:
-            assert pending_id is not None
+            assert pending_id is not None  # noqa: S101 - set with pending_job; for mypy
             return pending_id, pending_job
 
         result = await self._redis.xreadgroup(
@@ -806,7 +806,7 @@ class JobManager:
 
     async def queue_state(self) -> Dict[str, object]:
         await self.initialize()
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         paused = await self._redis.get(self._paused_key)
         reason = await self._redis.get(self._pause_reason_key)
         depth = await self._redis.xlen(self._stream)
@@ -822,21 +822,21 @@ class JobManager:
 
     async def pause(self, reason: Optional[str] = None) -> None:
         await self.initialize()
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         await self._redis.set(self._paused_key, 1)
         await self._redis.set(self._pause_reason_key, reason or "Paused via API")
         self._logger.warning("Job queue paused: %s", reason or "Paused via API")
 
     async def resume(self) -> None:
         await self.initialize()
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         await self._redis.delete(self._paused_key)
         await self._redis.delete(self._pause_reason_key)
         self._logger.info("Job queue resumed")
 
     async def update_job(self, job_id: str, update: JobStatusUpdate) -> Job:
         await self.initialize()
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         data = await self._redis.hgetall(self._job_key(job_id))
         if not data:
             raise KeyError(job_id)
@@ -871,7 +871,7 @@ class JobManager:
         self, job: Job, pipeline: Dict[str, Any], message: Optional[str] = None
     ) -> Job:
         await self.initialize()
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         next_attempt = job.attempt + 1
         if pipeline:
             pipeline = dict(pipeline)
@@ -907,7 +907,7 @@ class JobManager:
 
     async def acknowledge(self, message_id: str, job_id: str) -> None:
         await self.initialize()
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         try:
             await self._redis.xack(self._stream, self._group, message_id)
             await self._redis.xdel(self._stream, message_id)
@@ -921,7 +921,7 @@ class JobManager:
 
     async def clear_processed(self) -> int:
         await self.initialize()
-        assert self._redis is not None
+        assert self._redis is not None  # noqa: S101 - narrows for mypy, checks no input
         job_ids = await self._redis.zrange(self._job_index, 0, -1)
         removed = 0
         for job_id in job_ids:
